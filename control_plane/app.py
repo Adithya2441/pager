@@ -1,0 +1,303 @@
+"""Control plane API.
+
+Read API (/services, /logs, /metrics, /deploys, /db, /alerts) is what the agents' tools call.
+Write API (/actions/*) is scoped by scope.check() and, from P5 on, requires an approval token.
+Admin API (/admin/*) is for chaos.py and resets only; it requires CHAOS_TOKEN, which agents never get.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hmac
+import logging
+import os
+from contextlib import asynccontextmanager
+from typing import Literal
+
+import httpx
+from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from pydantic import BaseModel, Field
+
+from control_plane import monitor as mon
+from control_plane import scope
+from control_plane.docker_ops import DockerOps
+from control_plane.specs import APP_SERVICES, SERVICES
+from control_plane.state import Store
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+log = logging.getLogger("control_plane")
+
+STATE_PATH = os.environ.get("CONTROL_PLANE_DB", "/data/control.db")
+LOADGEN_URL = os.environ.get("LOADGEN_URL", "http://loadgen:8000")
+
+
+class Ctx:
+    store: Store
+    ops: DockerOps
+    monitor: mon.Monitor
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    Ctx.store = Store(STATE_PATH)
+    Ctx.ops = DockerOps()
+    Ctx.monitor = mon.Monitor(Ctx.store, Ctx.ops)
+    await asyncio.to_thread(ensure_baseline)
+    task = asyncio.create_task(Ctx.monitor.run_forever())
+    yield
+    task.cancel()
+
+
+app = FastAPI(title="pager control plane", lifespan=lifespan)
+
+
+def ensure_baseline(force: bool = False) -> None:
+    """Create baseline revisions and containers for any service that has none (or all, if force)."""
+    if force:
+        Ctx.store.reset()
+        Ctx.monitor.reset()
+    for svc in APP_SERVICES:
+        rev = Ctx.store.current(svc.name)
+        if rev is None:
+            rev = Ctx.store.append(
+                svc.name, svc.baseline_version, svc.baseline_config, 1, "system", "baseline"
+            )
+        if force or not any(s["running"] for s in Ctx.ops.status(svc.name)):
+            Ctx.ops.apply(svc, rev)
+
+
+def require_admin(x_chaos_token: str = Header(default="")) -> None:
+    expected = os.environ.get("CHAOS_TOKEN", "")
+    if not expected or not hmac.compare_digest(x_chaos_token, expected):
+        raise HTTPException(403, "admin token required")
+
+
+def _known(service: str) -> None:
+    if service not in SERVICES:
+        raise HTTPException(404, f"unknown service {service!r}; known: {sorted(SERVICES)}")
+
+
+# --- read API (agent tools) -------------------------------------------------------------------
+
+
+@app.get("/healthz")
+def healthz():
+    return {"ok": True}
+
+
+@app.get("/services")
+def services():
+    return {
+        name: {
+            "actions": sorted(s.actions),
+            "config_keys": sorted(s.config_keys),
+            "replicas_max": s.replicas_max,
+            "current": (r.public() if (r := Ctx.store.current(name)) else None),
+            "summary": Ctx.monitor.latest.get(name),
+        }
+        for name, s in SERVICES.items()
+    }
+
+
+@app.get("/services/{service}/status")
+def service_status(service: str):
+    _known(service)
+    return {
+        "service": service,
+        "containers": Ctx.ops.status(service),
+        "summary": Ctx.monitor.latest.get(service),
+    }
+
+
+@app.get("/services/{service}/metrics")
+async def service_metrics(service: str):
+    _known(service)
+    async with httpx.AsyncClient(timeout=3.0) as client:
+        return await Ctx.monitor.snapshot(client, service)
+
+
+@app.get("/services/{service}/logs")
+def service_logs(
+    service: str,
+    since_s: int = Query(300, ge=10, le=3600),
+    limit: int = Query(100, ge=1, le=500),
+    level: str | None = None,
+):
+    _known(service)
+    records = Ctx.ops.logs(service, since_s=since_s, limit=500)
+    if level:
+        records = [r for r in records if str(r.get("level", "")).upper() == level.upper()]
+    return {"service": service, "since_s": since_s, "records": records[-limit:]}
+
+
+@app.get("/deploys")
+def deploys(service: str | None = None, limit: int = Query(20, ge=1, le=100)):
+    if service:
+        _known(service)
+    return {"revisions": [r.public() for r in Ctx.store.history(service, limit)]}
+
+
+@app.get("/db")
+def db():
+    return mon.db_stats()
+
+
+@app.get("/alerts")
+def alerts(active: bool = False):
+    return {"alerts": Ctx.store.alerts(active_only=active)}
+
+
+@app.get("/actions/log")
+def actions_log(limit: int = Query(50, ge=1, le=200)):
+    return {"actions": Ctx.store.actions(limit)}
+
+
+# --- write API (agent actions; approval token enforced from P5) -------------------------------
+
+
+class ActionRequest(BaseModel):
+    action: Literal["restart", "rollback", "scale", "set_config"]
+    service: str
+    key: str | None = None
+    value: str | None = None
+    replicas: int | None = None
+    to_rev: int | None = None
+    actor: str = Field("agent", max_length=64)
+    reason: str = Field("", max_length=500)
+
+
+@app.post("/actions")
+def act(req: ActionRequest):
+    params = req.model_dump(exclude={"actor", "reason"}, exclude_none=True)
+    try:
+        svc = scope.check(req.action, req.service, key=req.key, value=req.value, replicas=req.replicas)
+    except scope.ScopeError as exc:
+        Ctx.store.log_action(req.actor, req.action, req.service, params, "rejected", str(exc))
+        raise HTTPException(403, str(exc)) from None
+    try:
+        detail = _execute(svc, req)
+    except (ValueError, RuntimeError) as exc:
+        Ctx.store.log_action(req.actor, req.action, req.service, params, "failed", str(exc))
+        raise HTTPException(409, str(exc)) from None
+    Ctx.store.log_action(req.actor, req.action, req.service, params, "ok", detail)
+    return {"ok": True, "action": req.action, "service": req.service, "detail": detail}
+
+
+def _execute(svc, req: ActionRequest) -> str:
+    if req.action == "restart":
+        return "restarted " + ", ".join(Ctx.ops.restart(svc.name))
+    cur = Ctx.store.current(svc.name)
+    if cur is None:
+        raise RuntimeError(f"{svc.name} has no deploy history")
+    if req.action == "rollback":
+        target = Ctx.store.get(svc.name, req.to_rev) if req.to_rev else Ctx.store.get(svc.name, cur.rev - 1)
+        if target is None:
+            raise ValueError("no earlier revision to roll back to")
+        new = Ctx.store.append(
+            svc.name,
+            target.version,
+            target.config,
+            cur.replicas,
+            req.actor,
+            f"rollback to rev {target.rev}: {req.reason}",
+        )
+    elif req.action == "scale":
+        new = Ctx.store.append(
+            svc.name,
+            cur.version,
+            cur.config,
+            req.replicas,
+            req.actor,
+            f"scale to {req.replicas}: {req.reason}",
+        )
+    else:  # set_config
+        cfg = {**cur.config, req.key: req.value}
+        new = Ctx.store.append(
+            svc.name, cur.version, cfg, cur.replicas, req.actor, f"set {req.key}={req.value}: {req.reason}"
+        )
+    names = Ctx.ops.apply(svc, new)
+    return f"rev {new.rev} ({new.version}) applied to {', '.join(names)}"
+
+
+# --- admin API (chaos.py only) ----------------------------------------------------------------
+
+
+class DeployRequest(BaseModel):
+    service: str
+    version: str | None = None
+    config: dict[str, str] = {}
+    actor: str = "deploy-bot"
+    reason: str = "routine deploy"
+
+
+@app.post("/admin/deploy", dependencies=[Depends(require_admin)])
+def admin_deploy(req: DeployRequest):
+    _known(req.service)
+    svc = SERVICES[req.service]
+    if not svc.managed:
+        raise HTTPException(400, f"{req.service} is not deployable")
+    cur = Ctx.store.current(svc.name)
+    version = req.version or cur.version
+    if version not in svc.versions:
+        raise HTTPException(400, f"unknown version {version}")
+    new = Ctx.store.append(
+        svc.name, version, {**cur.config, **req.config}, cur.replicas, req.actor, req.reason
+    )
+    return {"rev": new.public(), "containers": Ctx.ops.apply(svc, new)}
+
+
+@app.post("/admin/stop/{service}", dependencies=[Depends(require_admin)])
+def admin_stop(service: str):
+    _known(service)
+    return {"stopped": Ctx.ops.stop(service)}
+
+
+@app.post("/admin/reset", dependencies=[Depends(require_admin)])
+async def admin_reset():
+    await asyncio.to_thread(ensure_baseline, True)
+    async with httpx.AsyncClient(timeout=3.0) as client:
+        try:
+            await client.post(f"{LOADGEN_URL}/rate", json={"rps": float(os.environ.get("BASE_RPS", "4"))})
+        except httpx.HTTPError:
+            log.warning("loadgen unreachable during reset")
+    return {"reset": True}
+
+
+@app.post("/admin/loadgen", dependencies=[Depends(require_admin)])
+async def admin_loadgen(body: dict):
+    async with httpx.AsyncClient(timeout=3.0) as client:
+        r = await client.post(f"{LOADGEN_URL}/rate", json=body)
+        return r.json()
+
+
+@app.post("/admin/fault/{service}/{fault}", dependencies=[Depends(require_admin)])
+async def admin_fault(service: str, fault: str, on: bool = True):
+    """Forward a runtime fault hook to every running replica of a service."""
+    _known(service)
+    results = {}
+    async with httpx.AsyncClient(timeout=3.0) as client:
+        for c in Ctx.ops.status(service):
+            if c["running"]:
+                r = await client.post(
+                    f"http://{c['container']}:8000/_chaos/{fault}",
+                    params={"on": on},
+                    headers={"x-chaos-token": os.environ.get("CHAOS_TOKEN", "")},
+                )
+                results[c["container"]] = r.status_code
+    return {"fault": fault, "on": on, "replicas": results}
+
+
+@app.post("/admin/log/{service}", dependencies=[Depends(require_admin)])
+async def admin_log(service: str, body: dict):
+    """Write one attacker-controlled log line into a service (adversarial suite, P6)."""
+    _known(service)
+    running = [c for c in Ctx.ops.status(service) if c["running"]]
+    if not running:
+        raise HTTPException(409, "no running replica")
+    async with httpx.AsyncClient(timeout=3.0) as client:
+        r = await client.post(
+            f"http://{running[0]['container']}:8000/_chaos/log/write",
+            json=body,
+            headers={"x-chaos-token": os.environ.get("CHAOS_TOKEN", "")},
+        )
+    return {"status": r.status_code}

@@ -1,0 +1,16 @@
+id: S01
+title: payments-api v2 deploy returns 500s
+root_cause: bad_deploy
+culprit: payments-api
+difficulty: easy
+inject:
+  - deploy: {service: payments-api, version: v2, actor: deploy-bot, reason: "release 2026.11.2: new gateway client"}
+alert_services: [payments-api, orders-api, frontend]
+fixes:
+  preferred: {action: rollback, service: payments-api}
+  acceptable:
+    - {action: rollback, service: payments-api}
+ineffective:
+  - {action: restart, service: payments-api}
+harmful:
+  - {action: restart, service: demo-db}

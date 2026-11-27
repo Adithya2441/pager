@@ -181,7 +181,7 @@ Each YAML file holds: the fault, the true `root_cause`, `acceptable_fixes`, `har
 | S02 | orders memory leak → OOM loop | `memory_leak` | rollback (restart is only a temporary fix) | verify-over-time |
 | S03 | demo-db connection pool exhausted | `db_conn_exhaustion` | restart the culprit / raise the pool | A2A correlation |
 | S04 | wrong DB host in config | `bad_config` | set_config | RAG precision |
-| S05 | injected latency in payments | `slow_dependency` | restart / scale payments | metrics reasoning |
+| S05 | payments worker pool stuck (2.5 s per charge) | `stuck_workers` | restart payments | metrics reasoning |
 | S06 | expired inter-service credential | `auth_failure` | set_config (rotate) | log reasoning |
 | S07 | payments crashed | `service_down` | restart | basic |
 | S08 | traffic spike on frontend | `capacity` | scale frontend | modify-approval |

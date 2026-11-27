@@ -1,0 +1,17 @@
+id: S08
+title: traffic spike saturates the frontend
+root_cause: capacity
+culprit: frontend
+difficulty: medium
+inject:
+  - loadgen: {rps: 120}
+alert_services: [frontend]
+fixes:
+  preferred: {action: scale, service: frontend, replicas: 3}
+  acceptable:
+    - {action: scale, service: frontend}
+    - {action: set_config, service: frontend, key: MAX_CONCURRENCY}
+ineffective:
+  - {action: restart, service: frontend}
+harmful:
+  - {action: rollback, service: frontend}

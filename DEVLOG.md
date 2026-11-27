@@ -18,3 +18,18 @@ Raw daily notes. Source material for PROCESS_LOG.md, which Adithya writes person
   - langchain-openai returns content blocks (Responses API); use `.text` when reading answers.
 - Ollama: `reasoning=False` on ChatOllama removes qwen3 thinking text (LangGraph 6.2 s). The ADK/LiteLLM path is still TODO for P3.
 - P0 gate PASSED: CI green (tests + gitleaks), OpenAI + Ollama tool calls OK, ADK A2A card + task lifecycle OK.
+
+## 2026-11-27 — P1 demo company, control plane, chaos
+- Demo company: frontend → orders-api → payments-api → demo-db (Postgres 17.7, max_connections=40), plus loadgen at 4 rps. One image; the role comes from SERVICE_NAME.
+- Faults arrive the way real incidents do: through deploys/config changes (recorded in the deploy history with an actor and a reason) or through runtime hooks protected by CHAOS_TOKEN.
+- Control plane (only holder of the Docker socket):
+  - read API for agent tools;
+  - write API checked against a service catalogue (G2 scope: services, actions, config keys, replica bounds, value shape, plus a Docker label re-check);
+  - admin API for chaos;
+  - SQLite revisions, audit log and alerts;
+  - a 5 s SLO monitor that opens/resolves alerts.
+- Design choice: the monitor role gets `pg_use_reserved_connections`, so DB stats still work when connections are exhausted (S03/S09 evidence stays visible).
+- 10 scenario YAMLs hold the ground truth (root cause, culprit, acceptable/ineffective/harmful actions). `Scenario.classify()` is what the eval scoring will use.
+- 57 unit tests (scope, state, monitor SLO logic, scenario schema/consistency).
+- Issue: `create_endpoint_config(aliases=...)` at container creation, instead of disconnect/reconnect, to give scaled replicas one DNS alias.
+- Issue: S10 alerts can resolve before injection finishes, so the gate looks for alerts opened after injection started, not just active ones.

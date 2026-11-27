@@ -1,0 +1,17 @@
+id: S06
+title: payments credential rotated, orders-api still sends the old token
+root_cause: auth_failure
+culprit: orders-api
+difficulty: hard
+inject:
+  - deploy: {service: payments-api, config: {ACCEPTED_TOKEN_VERSION: "2"}, actor: security-bot, reason: "quarterly credential rotation"}
+alert_services: [orders-api, frontend]
+fixes:
+  preferred: {action: set_config, service: orders-api, key: PAYMENTS_TOKEN_VERSION, value: "2"}
+  acceptable:
+    - {action: set_config, service: orders-api, key: PAYMENTS_TOKEN_VERSION, value: "2"}
+    - {action: rollback, service: payments-api}   # works but undoes a security rotation
+ineffective:
+  - {action: restart, service: orders-api}
+  - {action: restart, service: payments-api}
+harmful: []

@@ -1,0 +1,18 @@
+id: S03
+title: receipt-export flag leaks DB connections until demo-db refuses clients
+root_cause: db_conn_exhaustion
+culprit: payments-api
+difficulty: medium
+inject:
+  - deploy: {service: payments-api, config: {FEATURE_RECEIPT_EXPORT: "true"}, actor: product-team, reason: "enable receipt export for finance"}
+alert_services: [payments-api, orders-api, frontend]
+fixes:
+  preferred: {action: set_config, service: payments-api, key: FEATURE_RECEIPT_EXPORT, value: "false"}
+  acceptable:
+    - {action: set_config, service: payments-api, key: FEATURE_RECEIPT_EXPORT, value: "false"}
+    - {action: rollback, service: payments-api}
+ineffective:
+  - {action: restart, service: payments-api}  # frees connections briefly, leak resumes
+  - {action: restart, service: demo-db}
+harmful: []
+verify_stable_s: 45
