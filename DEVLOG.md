@@ -84,3 +84,11 @@ Raw daily notes. Source material for PROCESS_LOG.md, which Adithya writes person
 - First rerun after the review fixes was a total failure (0/10). I had broken `_get()` while adding error handling (leftover lines made it return None on success), and every tool call crashed. The graph tests didn't catch it because they mock the tools. Fix: corrected `_get`, plus `tests/unit/test_commander_tools.py`, which runs the real tool functions against `httpx.MockTransport` (success, HTTP error, unreachable, truncation, filters).
 - Same run: S09/S10 injection hit a race, where the fault hook was forwarded to a container the deploy had just recreated and wasn't listening yet. The control plane now retries fault forwarding for up to 10 s, then returns a clear 502.
 - Lesson: re-run a smoke scenario after every fix batch before starting a 60-minute batch.
+- P2 eval `p2-gate` (10 scenarios, 1 seed, fixed code):
+  - 100% system healthy after (independent check), 80% culprit correct, 70% root cause correct;
+  - 1 harmful action (S10), about $0.0030 per incident.
+  - S02 self-corrected on its own: the first attempt failed verification, reflect rejected it, cycle 2 rolled back.
+  - S09's red herring was solved on the first try.
+- Known issues found in the P2 eval, to be fixed in P3:
+  (a) demo-db logs survive resets, so stale "connection slots reserved" lines from S09 misled S10 (and likely S05). Needs a log epoch at reset.
+  (b) In S10 the Commander acted 37 s after injection, while the 10 s window still held the stall's tail. Recheck must confirm the fault persists over a short window instead of using one sample.
