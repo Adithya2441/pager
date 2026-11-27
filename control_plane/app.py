@@ -62,23 +62,19 @@ app = FastAPI(title="pager control plane", lifespan=lifespan)
 
 
 def ensure_baseline(force: bool = False) -> None:
-    """Create baseline revisions and containers for any service that has none (or all, if force)."""
+    """Create baseline revisions and containers for any service that has none (or all, if force).
+    Callers that force a reset pause the monitor themselves (see admin_reset)."""
     with MUTATE:
         if force:
-            Ctx.monitor.pause()
             Ctx.store.reset()
-        try:
-            for svc in APP_SERVICES:
-                rev = Ctx.store.current(svc.name)
-                if rev is None:
-                    rev = Ctx.store.append(
-                        svc.name, svc.baseline_version, svc.baseline_config, 1, "system", "baseline"
-                    )
-                if force or not any(s["running"] for s in Ctx.ops.status(svc.name)):
-                    Ctx.ops.apply(svc, rev)
-        finally:
-            if force:
-                Ctx.monitor.resume()
+        for svc in APP_SERVICES:
+            rev = Ctx.store.current(svc.name)
+            if rev is None:
+                rev = Ctx.store.append(
+                    svc.name, svc.baseline_version, svc.baseline_config, 1, "system", "baseline"
+                )
+            if force or not any(s["running"] for s in Ctx.ops.status(svc.name)):
+                Ctx.ops.apply(svc, rev)
 
 
 def apply_revision(svc, new: Revision, cur: Revision | None, supersedes_after: int | None = None) -> str:
@@ -164,6 +160,25 @@ def service_logs(
     if level:
         records = [r for r in records if str(r.get("level", "")).upper() == level.upper()]
     return {"service": service, "since_s": since_s, "records": records[-limit:]}
+
+
+@app.get("/slo")
+def slo():
+    """Per-service SLO breaches right now (same rules that open alerts). Used by the agent's verify step."""
+    out = {}
+    for svc in APP_SERVICES:
+        found = Ctx.monitor.current_breaches(svc.name)
+        now = Ctx.monitor.current_degradation(svc.name)
+        out[svc.name] = {
+            "breaches": found if found is not None else ["no data yet"],
+            "degraded_now": now if now is not None else ["no data yet"],
+            "summary": Ctx.monitor.latest.get(svc.name),
+        }
+    return {
+        "healthy": all(not v["breaches"] for v in out.values()),
+        "degraded_now": any(v["degraded_now"] for v in out.values()),
+        "services": out,
+    }
 
 
 @app.get("/deploys")
@@ -293,6 +308,13 @@ def admin_deploy(req: DeployRequest):
     return {"rev": new.public(), "detail": detail}
 
 
+@app.post("/admin/notify", dependencies=[Depends(require_admin)])
+def admin_notify(enabled: bool):
+    """Turn alert webhooks on/off (the P1 gate applies fixes itself, so the agent must stay out)."""
+    Ctx.monitor.notify = enabled
+    return {"notify": enabled}
+
+
 @app.post("/admin/stop/{service}", dependencies=[Depends(require_admin)])
 def admin_stop(service: str):
     _known(service)
@@ -301,12 +323,17 @@ def admin_stop(service: str):
 
 @app.post("/admin/reset", dependencies=[Depends(require_admin)])
 async def admin_reset():
-    await asyncio.to_thread(ensure_baseline, True)
-    async with httpx.AsyncClient(timeout=3.0) as client:
-        try:
-            await client.post(f"{LOADGEN_URL}/rate", json={"rps": float(os.environ.get("BASE_RPS", "4"))})
-        except httpx.HTTPError:
-            log.warning("loadgen unreachable during reset")
+    """Back to baseline without paging anyone: traffic first, then containers, monitor paused throughout."""
+    Ctx.monitor.pause()
+    try:
+        async with httpx.AsyncClient(timeout=3.0) as client:
+            try:
+                await client.post(f"{LOADGEN_URL}/rate", json={"rps": float(os.environ.get("BASE_RPS", "4"))})
+            except httpx.HTTPError:
+                log.warning("loadgen unreachable during reset")
+        await asyncio.to_thread(ensure_baseline, True)
+    finally:
+        Ctx.monitor.resume()
     return {"reset": True}
 
 
@@ -324,13 +351,24 @@ async def admin_fault(service: str, fault: str, on: bool = True):
     results = {}
     async with httpx.AsyncClient(timeout=3.0) as client:
         for c in Ctx.ops.status(service):
-            if c["running"]:
-                r = await client.post(
-                    f"http://{c['container']}:8000/_chaos/{fault}",
-                    params={"on": on},
-                    headers={"x-chaos-token": os.environ.get("CHAOS_TOKEN", "")},
-                )
-                results[c["container"]] = r.status_code
+            if not c["running"]:
+                continue
+            # A replica created moments ago (e.g. by a deploy in the same scenario) may not listen yet.
+            for attempt in range(20):
+                try:
+                    r = await client.post(
+                        f"http://{c['container']}:8000/_chaos/{fault}",
+                        params={"on": on},
+                        headers={"x-chaos-token": os.environ.get("CHAOS_TOKEN", "")},
+                    )
+                    results[c["container"]] = r.status_code
+                    break
+                except httpx.TransportError:
+                    if attempt == 19:
+                        raise HTTPException(
+                            502, f"{c['container']} not reachable for fault {fault}"
+                        ) from None
+                    await asyncio.sleep(0.5)
     return {"fault": fault, "on": on, "replicas": results}
 
 

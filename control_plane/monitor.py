@@ -50,6 +50,7 @@ class Monitor:
     tracks: dict[str, _Track] = field(default_factory=dict)
     latest: dict[str, dict] = field(default_factory=dict)
     paused: bool = False
+    notify: bool = True  # chaos.py's P1 gate turns this off so the Commander stays out of the way
 
     async def run_forever(self) -> None:
         async with httpx.AsyncClient(timeout=3.0) as client:
@@ -90,15 +91,31 @@ class Monitor:
             if t.alert_id is None and t.breaches >= FIRE_AFTER:
                 t.alert_id = self.store.open_alert(service, "; ".join(reasons), snap)
                 log.warning("alert %s opened for %s: %s", t.alert_id, service, reasons)
-                await _notify(
-                    {"alert_id": t.alert_id, "service": service, "reasons": reasons, "snapshot": snap}
-                )
+                if self.notify:
+                    await _notify(
+                        {"alert_id": t.alert_id, "service": service, "reasons": reasons, "snapshot": snap}
+                    )
         else:
             t.clean, t.breaches = t.clean + 1, 0
             if t.alert_id is not None and t.clean >= RESOLVE_AFTER:
                 self.store.resolve_alert(t.alert_id)
                 log.info("alert %s resolved for %s", t.alert_id, service)
                 t.alert_id = None
+
+    def _restarted_recently(self, service: str) -> bool:
+        t = self.tracks.get(service)
+        return t is not None and time.time() - t.restart_seen_at < RESTART_BREACH_S
+
+    def current_breaches(self, service: str) -> list[str] | None:
+        """Breaches for the latest probe, with the same restart rule the alerts use."""
+        snap = self.latest.get(service)
+        return None if snap is None else breaches(snap, restarted_recently=self._restarted_recently(service))
+
+    def current_degradation(self, service: str) -> list[str] | None:
+        snap = self.latest.get(service)
+        return (
+            None if snap is None else degraded_now(snap, restarted_recently=self._restarted_recently(service))
+        )
 
     def pause(self) -> None:
         """Stop evaluating (used while a reset recreates every container on purpose)."""
@@ -136,7 +153,35 @@ def summarize(
         "health": health_states,
         "failing_checks": checks,
         "rss_mb": [m.get("rss_mb") for m in ok_metrics],
+        "requests_10s": sum(m.get("requests_10s", 0) for m in ok_metrics),
+        "error_rate_10s": _weighted(ok_metrics, "error_rate_10s", "requests_10s"),
+        "latency_p95_10s_ms": max(
+            (m["latency_p95_10s_ms"] for m in ok_metrics if m.get("latency_p95_10s_ms") is not None),
+            default=None,
+        ),
     }
+
+
+def _weighted(rows: list[dict], rate_key: str, n_key: str) -> float:
+    n = sum(r.get(n_key, 0) for r in rows)
+    return round(sum(r.get(rate_key, 0) * r.get(n_key, 0) for r in rows) / n, 3) if n else 0.0
+
+
+def degraded_now(snap: dict, restarted_recently: bool = False) -> list[str]:
+    """Like breaches(), but on the last 10 s only: is the service unhealthy at this moment?"""
+    reasons = []
+    if snap["replicas_running"] == 0:
+        reasons.append("no running replicas")
+    if restarted_recently:
+        reasons.append("restarted in the last 60 s")
+    if snap.get("requests_10s", 0) >= 3 and snap.get("error_rate_10s", 0) > ERROR_RATE_SLO:
+        reasons.append(f"error rate (10 s) {snap['error_rate_10s']:.0%}")
+    p95 = snap.get("latency_p95_10s_ms")
+    if p95 is not None and p95 > P95_SLO_MS:
+        reasons.append(f"p95 (10 s) {p95:.0f} ms")
+    if any(h != "ok" for h in snap["health"]):
+        reasons.append("health check failing")
+    return reasons
 
 
 def breaches(snap: dict, restarted_recently: bool = False) -> list[str]:

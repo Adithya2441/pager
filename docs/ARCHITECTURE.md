@@ -83,3 +83,48 @@ An alert opens after 2 consecutive breaching probes and resolves after 3 clean o
 - `pager-core`: control plane and (from P2) agents, dashboard, pager-db.
 
 Agents can't reach demo services directly; everything goes through the control plane API.
+
+## Commander *(P2)*
+
+A LangGraph state machine, checkpointed to Postgres (`pager-db`) after every node, with the incident id as thread id.
+
+```
+triage -> plan -> investigate -> hypothesize -> propose -> approve -> execute -> verify
+  propose refused twice   -> escalate -> postmortem
+  verify ok               -> postmortem
+  verify failed           -> reflect -> plan (next cycle); after 3 cycles -> escalate
+```
+
+| Node | LLM? | What it does |
+|---|---|---|
+| plan | yes (`Plan`) | Investigation steps for this cycle, given the trigger, the ledger and the reflect step's focus |
+| investigate | yes (tool loop) | Calls read-only tools (`list_services`, `get_slo_status`, `get_service_logs`, `get_service_metrics`, `get_deploy_history`, `get_db_connections`), at most 10 calls |
+| hypothesize | yes (`Hypothesis`) | Root cause from a fixed taxonomy, culprit, causal chain, cited evidence, confidence |
+| propose | yes (`ProposedAction`) | One action, or `none` |
+| validate (inside propose) | no | Scope pre-check (the same `control_plane.scope` the executor enforces) plus the ledger rule. One retry with the refusal reason, then escalate |
+| approve | no (P2) | Auto-approve, recorded; **P5 replaces this with `interrupt()` and the dashboard** |
+| execute | no | `POST /actions` on the control plane, the only write path |
+| verify | no | Polls `/slo` until every service is clean for 40 s (timeout 180 s). This is objective, not the model's opinion |
+| reflect | yes (`Reflection`) | Classifies the failure: the *hypothesis* was wrong, or the *action* was insufficient |
+| postmortem | yes (`Postmortem`) | Written for every incident, including escalated ones |
+
+**Hypothesis ledger (self-correction, enforced in code).** Every failed attempt is recorded with the part that was disproven.
+- A rejected **action** signature can never be proposed again.
+- A rejected **hypothesis** (root cause, culprit) is blocked whatever the action.
+- An action-only rejection keeps the diagnosis open. In S02, "memory leak in orders-api" is right, a restart only buys about 30 s, and a rollback is still allowed.
+
+**Trust boundaries.** The Commander's container gets only the LLM variables, `CONTROL_PLANE_URL` and the pager-db DSN. It has no `CHAOS_TOKEN`, no Docker socket and no approval key. Every tool result is wrapped in `<untrusted_data>`.
+
+**Accounting.** Each LLM call is written to `llm_calls` (node, model, tokens in/out, latency). Each step is written to `incident_events`. The eval harness and the dashboard read these.
+
+## Eval harness *(P2, extended in P7)*
+
+`evals/harness.py` runs each scenario:
+1. reset;
+2. inject;
+3. the monitor alerts the Commander through the webhook, with no harness involvement;
+4. wait for the incident to close;
+5. score against the scenario's ground truth (`Scenario.classify` for every executed action);
+6. run an independent `wait_healthy` check.
+
+`evals/report.py` produces the Markdown tables with 95% bootstrap CIs. `evals/pricing.py` holds the dated price table.
