@@ -1,0 +1,93 @@
+"""LLM provider switch shared by the Commander (LangGraph) and the Analyst (Google ADK).
+
+One env var (LLM_PROVIDER, or a per-agent override such as ANALYST_LLM_PROVIDER) picks the
+backend. Both frameworks get the same model so eval runs compare providers, not frameworks.
+"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from typing import Literal
+
+from dotenv import load_dotenv
+
+load_dotenv()
+
+Provider = Literal["openai", "ollama", "nim", "gemini"]
+PROVIDERS: tuple[Provider, ...] = ("openai", "ollama", "nim", "gemini")
+
+NIM_BASE_URL = "https://integrate.api.nvidia.com/v1"
+
+
+@dataclass(frozen=True)
+class LLMConfig:
+    provider: Provider
+    model: str
+    base_url: str | None
+    api_key_env: str | None
+
+
+def resolve(agent: str | None = None) -> LLMConfig:
+    """Return the config for an agent ("commander", "analyst", ...) or the global default."""
+    provider = None
+    if agent:
+        provider = os.getenv(f"{agent.upper()}_LLM_PROVIDER")
+    provider = (provider or os.getenv("LLM_PROVIDER", "openai")).lower()
+    if provider not in PROVIDERS:
+        raise ValueError(f"LLM_PROVIDER must be one of {PROVIDERS}, got {provider!r}")
+
+    if provider == "openai":
+        return LLMConfig("openai", _need("OPENAI_MODEL"), None, "OPENAI_API_KEY")
+    if provider == "ollama":
+        base = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
+        return LLMConfig("ollama", os.getenv("OLLAMA_MODEL", "qwen3:14b"), base, None)
+    if provider == "nim":
+        return LLMConfig("nim", _need("NIM_MODEL"), NIM_BASE_URL, "NVIDIA_API_KEY")
+    return LLMConfig("gemini", _need("GEMINI_MODEL"), None, "GOOGLE_API_KEY")
+
+
+def langchain_chat_model(agent: str | None = None, temperature: float = 0.0):
+    """Chat model for LangGraph nodes."""
+    cfg = resolve(agent)
+    if cfg.provider == "ollama":
+        from langchain_ollama import ChatOllama
+
+        return ChatOllama(model=cfg.model, base_url=cfg.base_url, temperature=temperature)
+
+    from langchain_openai import ChatOpenAI
+
+    if cfg.provider == "gemini":
+        # Gemini's OpenAI-compatible endpoint keeps one client code path.
+        base = "https://generativelanguage.googleapis.com/v1beta/openai/"
+        return ChatOpenAI(model=cfg.model, base_url=base, api_key=_key(cfg), temperature=temperature)
+    return ChatOpenAI(model=cfg.model, base_url=cfg.base_url, api_key=_key(cfg), temperature=temperature)
+
+
+def adk_model(agent: str | None = "analyst"):
+    """Model object for a Google ADK LlmAgent."""
+    cfg = resolve(agent)
+    if cfg.provider == "gemini":
+        os.environ.setdefault("GOOGLE_GENAI_USE_VERTEXAI", "FALSE")
+        return cfg.model  # ADK talks to Gemini natively
+
+    from google.adk.models.lite_llm import LiteLlm
+
+    if cfg.provider == "openai":
+        return LiteLlm(model=f"openai/{cfg.model}", api_key=_key(cfg))
+    if cfg.provider == "ollama":
+        # ollama_chat/ supports tool calling; plain ollama/ does not.
+        return LiteLlm(model=f"ollama_chat/{cfg.model}", api_base=cfg.base_url)
+    return LiteLlm(model=f"openai/{cfg.model}", api_base=cfg.base_url, api_key=_key(cfg))
+
+
+def _need(name: str) -> str:
+    value = os.getenv(name)
+    if not value:
+        raise RuntimeError(f"{name} is not set (see .env.example)")
+    return value
+
+
+def _key(cfg: LLMConfig) -> str:
+    assert cfg.api_key_env
+    return _need(cfg.api_key_env)
