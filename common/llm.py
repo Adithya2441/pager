@@ -47,21 +47,26 @@ def resolve(agent: str | None = None) -> LLMConfig:
     return LLMConfig("gemini", _need("GEMINI_MODEL"), None, "GOOGLE_API_KEY")
 
 
-def langchain_chat_model(agent: str | None = None, temperature: float = 0.0):
-    """Chat model for LangGraph nodes."""
+def langchain_chat_model(agent: str | None = None, temperature: float | None = None):
+    """Chat model for LangGraph nodes.
+
+    temperature is only sent when given: OpenAI reasoning models (gpt-6-*) reject it.
+    """
     cfg = resolve(agent)
+    extra = {} if temperature is None else {"temperature": temperature}
     if cfg.provider == "ollama":
         from langchain_ollama import ChatOllama
 
-        return ChatOllama(model=cfg.model, base_url=cfg.base_url, temperature=temperature)
+        # reasoning=False keeps qwen3 <think> text out of answers and A2A artifacts.
+        return ChatOllama(model=cfg.model, base_url=cfg.base_url, reasoning=False, **extra)
 
     from langchain_openai import ChatOpenAI
 
+    base = cfg.base_url
     if cfg.provider == "gemini":
         # Gemini's OpenAI-compatible endpoint keeps one client code path.
         base = "https://generativelanguage.googleapis.com/v1beta/openai/"
-        return ChatOpenAI(model=cfg.model, base_url=base, api_key=_key(cfg), temperature=temperature)
-    return ChatOpenAI(model=cfg.model, base_url=cfg.base_url, api_key=_key(cfg), temperature=temperature)
+    return ChatOpenAI(model=cfg.model, base_url=base, api_key=_key(cfg), **extra)
 
 
 def adk_model(agent: str | None = "analyst"):
