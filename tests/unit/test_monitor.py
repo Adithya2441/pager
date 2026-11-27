@@ -1,4 +1,4 @@
-from control_plane.monitor import breaches, summarize
+from control_plane.monitor import breaches, degraded_now, summarize
 
 
 def _replica(running=True, restarts=0, oom=False):
@@ -92,3 +92,13 @@ async def test_pause_resolves_alerts_and_ignores_probes(tmp_path):
     assert store.alerts(active_only=True) == []
     await m.probe_all(client=None)  # paused: returns before touching docker or http
     assert m.latest == {}
+
+
+def test_degraded_now_uses_the_short_window():
+    """S10: the 30 s window still breaches while the last 10 s are already clean."""
+    m = {**_metrics(100, 0.2, 2600), "requests_10s": 40, "error_rate_10s": 0.0, "latency_p95_10s_ms": 160.0}
+    snap = summarize("payments-api", [_replica()], [m], [{"status": "ok"}])
+    assert breaches(snap)
+    assert degraded_now(snap) == []
+    snap_bad = summarize("payments-api", [_replica()], [{**m, "error_rate_10s": 0.5}], [{"status": "ok"}])
+    assert degraded_now(snap_bad)

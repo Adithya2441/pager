@@ -47,3 +47,40 @@ Raw daily notes. Source material for PROCESS_LOG.md, which Adithya writes person
 - Mistake I made: plain `pytest` collected the live gate test (loading .env exposed CHAOS_TOKEN) and ran a second gate concurrently with the background one. Fix: `addopts = -m 'not live'` plus explicit `PAGER_LIVE=1`. I discarded that gate run and reran it after the fixes.
 - Gate run 1 after the fixes: 9/10. S10 never self-healed. Root cause: YAML 1.1 parses the key `on:` as boolean True, so `{on: false}` never reached the stall hook and the stall stayed on. Fix: key renamed to `enabled`, plus the scenario validator now checks the allowed argument keys of every inject step (regression test included). S10 alone then passed (detect 12.5 s, healthy 74.5 s).
 - Observation for the eval design: in S01/S04/S06/S07/S08 the first alert is on `frontend`, the symptom, not on the culprit. The agent has to trace downstream, which is exactly what the Analyst over A2A is for.
+
+## 2026-11-27 — P2 Commander
+- LangGraph Commander:
+  - plan → investigate (read-only tool loop) → hypothesize → propose → approve (auto in P2) → execute → verify (objective SLO polling) → reflect/replan → postmortem;
+  - Postgres checkpointer plus incidents, an event trace and per-call token accounting in pager-db (pgvector image, ready for P4).
+- Design decision: the LLM never holds a write tool. It proposes typed actions; code validates them (scope + ledger) and executes them.
+- Design decision: the ledger distinguishes a "hypothesis wrong" rejection from an "action insufficient" one. A naive "never repeat a hypothesis" rule would have blocked the correct S02 rollback after a failed restart.
+- S09 made a genuine red herring: a harmless frontend v1.1 deploy plus warning noise, at the same time as the real payments flag change.
+- Scripted unit test (fake LLM + fake control plane) proves the reflect → replan → resolve path deterministically: cycle 1 rolls back the frontend, verify fails, the hypothesis is disproven, cycle 2 fixes payments.
+- Issue: multi-statement DDL can't be a prepared statement (psycopg with prepare_threshold=0). Fixed with `prepare=False`.
+- Issue: a LangChain StructuredTool can't be monkeypatched, so a `catalogue()` seam was added.
+- First autonomous run, S01: resolved in 98 s, 7 LLM calls, 18.8K in / 1.9K out tokens, about $0.003 on gpt-6-luna. Correct culprit (payments-api, bad_deploy, 0.98 confidence).
+- Baseline eval `p2-baseline` (all 10 scenarios, 1 seed, code before the review fixes):
+  - 9/10 incidents ran; root cause correct 67%, culprit correct 67%, no harmful actions;
+  - about 6.7 LLM calls and $0.0027 per incident, resolve time about 87 s.
+- Failures and what they taught:
+  - S02 "self-resolved" while still crash-looping. `/slo` lacked the restart rule, so verify saw the gap between restarts as healthy. Fixed (review #3).
+  - S10 scaled payments on a false alarm (restraint failure). New `recheck` node: no mutation when no service is degraded in the last 10 s (new 10 s window next to the 30 s alerting window). The action is held as "watch". If waiting fails, the ledger lets the next cycle act.
+  - S09 got no incident. Reset bug: S08 left loadgen at 120 rps, reset rebuilt the frontend before lowering traffic, and a phantom alert opened an incident that swallowed S09's alerts. Reset now lowers traffic first with the monitor paused throughout; the harness waits for the Commander to be idle after a reset too.
+  - S05: correct action (restart payments), wrong diagnosis (blamed DB connections). A genuine reasoning gap, left as is; this is what the Analyst (P3) and runbooks (P4) target.
+- Ground-truth corrections, made before any final eval and documented here:
+  - S06 culprit orders-api → payments-api. The schema defines the culprit as the service whose change caused the incident, and the rotation happened on payments. The fix (orders config) is unchanged.
+  - S08 threshold 3 → 2 replicas (MAX_CONCURRENCY ≥ 16). Measured: 2 replicas restored all SLOs in the baseline run, so the earlier ≥3 was an unverified calculation.
+- Review of P2 (/code-review high), 10 findings, all fixed with tests:
+  - verify trusted a failed /slo call;
+  - the busy lock could wedge;
+  - /slo lacked the restart rule;
+  - the webhook made the agent act during the P1 gate (now an admin notify toggle);
+  - "none" bypassed the ledger;
+  - tool/HTTP exceptions killed incidents;
+  - injection errors were counted as agent misses;
+  - the retry rule used string matching;
+  - refused executions were counted as actions;
+  - pricing was computed from the joined model string.
+- First rerun after the review fixes was a total failure (0/10). I had broken `_get()` while adding error handling (leftover lines made it return None on success), and every tool call crashed. The graph tests didn't catch it because they mock the tools. Fix: corrected `_get`, plus `tests/unit/test_commander_tools.py`, which runs the real tool functions against `httpx.MockTransport` (success, HTTP error, unreachable, truncation, filters).
+- Same run: S09/S10 injection hit a race, where the fault hook was forwarded to a container the deploy had just recreated and wasn't listening yet. The control plane now retries fault forwarding for up to 10 s, then returns a clear 502.
+- Lesson: re-run a smoke scenario after every fix batch before starting a 60-minute batch.

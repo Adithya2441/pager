@@ -1,0 +1,159 @@
+"""pager-db: the Commander's durable system of record.
+
+One Postgres holds the LangGraph checkpoints (so an incident survives a Commander restart), the
+incident table, an append-only event trace per incident (what the dashboard and eval read), and
+token/latency accounting for every LLM call.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+import uuid
+from functools import lru_cache
+
+from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
+from psycopg_pool import ConnectionPool
+
+DSN = os.environ.get("PAGER_DB_DSN", "postgresql://pager:pager@localhost:5433/pager")
+
+SCHEMA = """
+create table if not exists incidents (
+  id uuid primary key,
+  opened_at double precision not null,
+  closed_at double precision,
+  status text not null,                -- open | resolved | self_resolved | escalated | failed
+  trigger jsonb not null,              -- first alert
+  root_cause text,
+  culprit text,
+  summary text,
+  postmortem text
+);
+create table if not exists incident_events (
+  id bigserial primary key,
+  incident_id uuid not null references incidents(id),
+  ts double precision not null,
+  node text not null,
+  kind text not null,
+  data jsonb not null
+);
+create index if not exists incident_events_by_incident on incident_events(incident_id, id);
+create table if not exists llm_calls (
+  id bigserial primary key,
+  incident_id uuid,
+  ts double precision not null,
+  agent text not null,
+  node text not null,
+  provider text not null,
+  model text not null,
+  input_tokens int,
+  output_tokens int,
+  latency_ms int not null
+);
+"""
+
+
+@lru_cache(maxsize=1)
+def pool() -> ConnectionPool:
+    p = ConnectionPool(
+        DSN,
+        min_size=1,
+        max_size=8,
+        kwargs={"autocommit": True, "prepare_threshold": 0, "row_factory": dict_row},
+        open=True,
+    )
+    with p.connection() as conn:
+        conn.execute(SCHEMA, prepare=False)  # multi-statement DDL cannot be prepared
+    return p
+
+
+def new_incident(trigger: dict) -> str:
+    incident_id = str(uuid.uuid4())
+    with pool().connection() as conn:
+        conn.execute(
+            "insert into incidents(id, opened_at, status, trigger) values (%s, %s, 'open', %s)",
+            (incident_id, time.time(), Jsonb(trigger)),
+        )
+    event(incident_id, "server", "trigger", trigger)
+    return incident_id
+
+
+def open_incident() -> dict | None:
+    with pool().connection() as conn:
+        return conn.execute(
+            "select * from incidents where status = 'open' order by opened_at desc limit 1"
+        ).fetchone()
+
+
+def close_incident(incident_id: str, status: str, **fields) -> None:
+    allowed = {"root_cause", "culprit", "summary", "postmortem"}
+    sets = ", ".join(f"{k} = %s" for k in fields if k in allowed)
+    values = [v for k, v in fields.items() if k in allowed]
+    with pool().connection() as conn:
+        conn.execute(
+            f"update incidents set status = %s, closed_at = %s{', ' + sets if sets else ''} where id = %s",
+            (status, time.time(), *values, incident_id),
+        )
+
+
+def get_incident(incident_id: str) -> dict | None:
+    with pool().connection() as conn:
+        inc = conn.execute("select * from incidents where id = %s", (incident_id,)).fetchone()
+        if inc is None:
+            return None
+        inc["events"] = conn.execute(
+            "select ts, node, kind, data from incident_events where incident_id = %s order by id",
+            (incident_id,),
+        ).fetchall()
+        inc["llm"] = conn.execute(
+            "select count(*) as calls, coalesce(sum(input_tokens), 0) as input_tokens, "
+            "coalesce(sum(output_tokens), 0) as output_tokens, coalesce(sum(latency_ms), 0) as latency_ms, "
+            "string_agg(distinct model, ',') as models "
+            "from llm_calls where incident_id = %s",
+            (incident_id,),
+        ).fetchone()
+        inc["llm"]["by_model"] = conn.execute(
+            "select provider, model, count(*) as calls, coalesce(sum(input_tokens), 0) as input_tokens, "
+            "coalesce(sum(output_tokens), 0) as output_tokens from llm_calls where incident_id = %s "
+            "group by provider, model",
+            (incident_id,),
+        ).fetchall()
+    return inc
+
+
+def list_incidents(limit: int = 20) -> list[dict]:
+    with pool().connection() as conn:
+        return conn.execute(
+            "select id, opened_at, closed_at, status, root_cause, culprit, summary from incidents "
+            "order by opened_at desc limit %s",
+            (limit,),
+        ).fetchall()
+
+
+def event(incident_id: str, node: str, kind: str, data: dict | list | str) -> None:
+    payload = data if isinstance(data, dict | list) else {"text": data}
+    with pool().connection() as conn:
+        conn.execute(
+            "insert into incident_events(incident_id, ts, node, kind, data) values (%s, %s, %s, %s, %s)",
+            (incident_id, time.time(), node, kind, Jsonb(json.loads(json.dumps(payload, default=str)))),
+        )
+
+
+def record_llm_call(
+    incident_id: str | None,
+    agent: str,
+    node: str,
+    provider: str,
+    model: str,
+    input_tokens: int | None,
+    output_tokens: int | None,
+    latency_ms: int,
+) -> None:
+    with pool().connection() as conn:
+        conn.execute(
+            "insert into llm_calls(incident_id, ts, agent, node, provider, model, input_tokens, "
+            "output_tokens, latency_ms) values (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
+            (incident_id, time.time(), agent, node, provider, model, input_tokens, output_tokens, latency_ms),
+        )

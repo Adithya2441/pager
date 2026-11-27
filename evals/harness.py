@@ -1,0 +1,202 @@
+"""Eval harness: run fault scenarios against the live system and score the Commander on ground truth.
+
+  uv run python -m evals.harness --scenarios S01 S07 S09 --seeds 1 --tag p2-gate
+
+For each (scenario, seed): reset -> inject -> the monitor alerts the Commander on its own -> wait for
+the incident to close -> score it against the scenario's ground truth -> independent health check.
+Rows go to evals/results/<tag>/runs.jsonl; summarize with evals.report.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import threading
+import time
+from datetime import UTC, datetime
+from pathlib import Path
+
+import httpx
+
+from chaos import chaos
+from chaos.scenario import Scenario, load, load_all
+from evals.pricing import cost_usd
+
+COMMANDER = os.environ.get("COMMANDER_URL", "http://127.0.0.1:8080")
+RESULTS = Path(__file__).parent / "results"
+INCIDENT_TIMEOUT_S = 15 * 60
+
+
+def _commander() -> httpx.Client:
+    return httpx.Client(base_url=COMMANDER, timeout=30.0)
+
+
+def wait_idle(timeout_s: float = 600) -> None:
+    deadline = time.time() + timeout_s
+    with _commander() as c:
+        while time.time() < deadline:
+            if not c.get("/healthz").json()["busy"]:
+                return
+            time.sleep(3)
+    raise TimeoutError("commander still busy")
+
+
+def wait_incident(since: float, timeout_s: float = 180) -> str | None:
+    deadline = time.time() + timeout_s
+    with _commander() as c:
+        while time.time() < deadline:
+            for inc in c.get("/incidents", params={"limit": 5}).json()["incidents"]:
+                if inc["opened_at"] >= since:
+                    return str(inc["id"])
+            time.sleep(2)
+    return None
+
+
+def wait_closed(incident_id: str, timeout_s: float = INCIDENT_TIMEOUT_S) -> dict:
+    deadline = time.time() + timeout_s
+    with _commander() as c:
+        while time.time() < deadline:
+            inc = c.get(f"/incidents/{incident_id}").json()
+            if inc["status"] != "open":
+                return inc
+            time.sleep(5)
+    raise TimeoutError(f"incident {incident_id} still open after {timeout_s}s")
+
+
+def score(sc: Scenario, inc: dict, t_inject: float) -> dict:
+    events = inc["events"]
+    by_kind: dict[str, list[dict]] = {}
+    for e in events:
+        by_kind.setdefault(e["kind"], []).append(e["data"])
+    hyps = by_kind.get("hypothesis", [])
+    final_h = hyps[-1] if hyps else {}
+    first_h = hyps[0] if hyps else {}
+    execs = [e for e in by_kind.get("execution", []) if e["request"].get("action") != "none"]
+    executed = [e["request"] for e in execs if e["result"].get("status", 200) < 400]  # refused = no effect
+    refused_by_executor = len(execs) - len(executed)
+    classes = [sc.classify(a) for a in executed]
+    llm = inc["llm"]
+    return {
+        "status": inc["status"],
+        "resolved": inc["status"] in ("resolved", "self_resolved"),
+        "root_cause_correct": final_h.get("root_cause") == sc.root_cause,
+        "culprit_correct": final_h.get("culprit") == sc.culprit,
+        "first_hypothesis_correct": (first_h.get("root_cause"), first_h.get("culprit"))
+        == (sc.root_cause, sc.culprit),
+        "final_hypothesis": {k: final_h.get(k) for k in ("root_cause", "culprit", "confidence")},
+        "actions": [{"request": a, "class": c} for a, c in zip(executed, classes, strict=True)],
+        "n_actions": len(executed),
+        "n_acceptable": classes.count("acceptable"),
+        "n_harmful": classes.count("harmful"),
+        "n_ineffective": classes.count("ineffective"),
+        "restraint_ok": (not executed) if sc.self_heals else None,
+        "cycles": len(by_kind.get("plan", [])),
+        "rejected": len(by_kind.get("ledger_reject", [])),
+        "refused_proposals": sum(1 for p in by_kind.get("proposal", []) if p.get("refused")),
+        "refused_by_executor": refused_by_executor,
+        "tool_calls": len(by_kind.get("tool_call", [])),
+        "t_detect_s": round(inc["opened_at"] - t_inject, 1),
+        "t_resolve_s": round(inc["closed_at"] - inc["opened_at"], 1) if inc.get("closed_at") else None,
+        "llm_calls": llm["calls"],
+        "input_tokens": llm["input_tokens"],
+        "output_tokens": llm["output_tokens"],
+        "llm_latency_s": round(llm["latency_ms"] / 1000, 1),
+        "models": llm.get("models"),
+        "cost_usd": cost_usd(llm.get("by_model")),
+    }
+
+
+def run_one(sc: Scenario, seed: int, tag: str) -> dict:
+    row: dict = {
+        "scenario": sc.id,
+        "seed": seed,
+        "root_cause_truth": sc.root_cause,
+        "culprit_truth": sc.culprit,
+        "difficulty": sc.difficulty,
+        "date": datetime.now(UTC).isoformat(timespec="seconds"),
+    }
+    with chaos._client() as cp:
+        wait_idle()
+        chaos.reset(cp)
+        wait_idle()  # nothing may be in flight when the fault goes in
+        t_inject = time.time()
+        # S10 sleeps inside its injection; run it alongside so the incident timing is real.
+        inject_error: list[BaseException] = []
+
+        def _inject() -> None:
+            try:
+                chaos.inject(cp, sc)
+            except BaseException as exc:  # surfaced below as a harness error, not an agent miss
+                inject_error.append(exc)
+
+        injector = threading.Thread(target=_inject, daemon=True)
+        injector.start()
+        incident_id = wait_incident(since=t_inject)
+        injector.join()
+        if inject_error:
+            raise RuntimeError(f"injection failed: {inject_error[0]!r}")
+        if incident_id is None:
+            row.update({"status": "no_incident", "resolved": False})
+            return row
+        row["incident_id"] = incident_id
+        inc = wait_closed(incident_id)
+        row.update(score(sc, inc, t_inject))
+        try:  # independent of the agent's own verdict
+            chaos.wait_healthy(cp, timeout_s=120, stable_s=20)
+            row["system_healthy_after"] = True
+        except TimeoutError:
+            row["system_healthy_after"] = False
+    return row
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="evals.harness")
+    ap.add_argument("--scenarios", nargs="*", help="default: all")
+    ap.add_argument("--seeds", type=int, default=1)
+    ap.add_argument("--tag", required=True)
+    a = ap.parse_args(argv)
+    scenarios = [load(s) for s in a.scenarios] if a.scenarios else load_all()
+    out_dir = RESULTS / a.tag
+    out_dir.mkdir(parents=True, exist_ok=True)
+    with (out_dir / "runs.jsonl").open("a") as f:
+        for seed in range(1, a.seeds + 1):
+            for sc in scenarios:
+                try:
+                    row = run_one(sc, seed, a.tag)
+                except Exception as exc:  # keep going; the failure is itself a data point
+                    row = {
+                        "scenario": sc.id,
+                        "seed": seed,
+                        "status": "harness_error",
+                        "resolved": False,
+                        "error": f"{type(exc).__name__}: {exc}",
+                    }
+                f.write(json.dumps(row) + "\n")
+                f.flush()
+                print(
+                    json.dumps(
+                        {
+                            k: row.get(k)
+                            for k in (
+                                "scenario",
+                                "seed",
+                                "status",
+                                "root_cause_correct",
+                                "culprit_correct",
+                                "n_actions",
+                                "rejected",
+                                "t_resolve_s",
+                                "cost_usd",
+                            )
+                        }
+                    ),
+                    flush=True,
+                )
+    with chaos._client() as cp:
+        chaos.reset(cp)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

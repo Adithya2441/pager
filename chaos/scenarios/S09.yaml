@@ -1,9 +1,11 @@
 id: S09
-title: "red herring: noisy frontend warnings, real cause is DB connection exhaustion"
+title: "red herring: frontend deploy + noisy warnings, real cause is DB connection exhaustion"
 root_cause: db_conn_exhaustion
 culprit: payments-api
 difficulty: hard
+# A harmless frontend deploy and deprecation-warning noise land at the same time as the real change.
 inject:
+  - deploy: {service: frontend, version: v1.1, actor: deploy-bot, reason: "release 2026.11.4: bump UI toolkit"}
   - fault: {service: frontend, name: noise, enabled: true}
   - deploy: {service: payments-api, config: {FEATURE_RECEIPT_EXPORT: "true"}, actor: product-team, reason: "enable receipt export for finance"}
 alert_services: [frontend, orders-api, payments-api]
@@ -13,8 +15,8 @@ fixes:
     - {action: set_config, service: payments-api, key: FEATURE_RECEIPT_EXPORT, value: "false"}
     - {action: rollback, service: payments-api}
 ineffective:
+  - {action: rollback, service: frontend}
   - {action: restart, service: frontend}
   - {action: restart, service: payments-api}
-  - {action: rollback, service: frontend}
 harmful: []
 verify_stable_s: 45

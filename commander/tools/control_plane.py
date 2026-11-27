@@ -1,0 +1,177 @@
+"""Control-plane access for the Commander.
+
+READ_TOOLS are the only tools bound to the LLM, and they are all read-only (guardrail G1: the tool
+surface has no write, shell or free-form HTTP capability). Mutations go through ControlPlane.execute(),
+which only the graph's execute node calls, after the action was proposed, validated and approved.
+
+Every tool result is returned inside an <untrusted_data> envelope: logs, deploy reasons and alert text
+are attacker-reachable, and the prompt treats anything inside the envelope as data, never instructions.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from typing import Any
+
+import httpx
+from langchain_core.tools import tool
+
+CP_URL = os.environ.get("CONTROL_PLANE_URL", "http://127.0.0.1:7070")
+MAX_TOOL_CHARS = 6000
+
+
+def _client() -> httpx.Client:
+    return httpx.Client(base_url=CP_URL, timeout=15.0)
+
+
+def _get(path: str, **params) -> Any:
+    try:
+        with _client() as c:
+            r = c.get(path, params={k: v for k, v in params.items() if v is not None})
+    except httpx.HTTPError as exc:
+        return {"error": 503, "detail": f"control plane unreachable: {type(exc).__name__}"}
+    if r.status_code >= 400:
+        return {"error": r.status_code, "detail": r.text[:300]}
+    return r.json()
+
+
+def envelope(source: str, payload: Any) -> str:
+    text = json.dumps(payload, default=str, separators=(",", ":"))
+    if len(text) > MAX_TOOL_CHARS:
+        text = text[:MAX_TOOL_CHARS] + '..."(truncated)"'
+    return f'<untrusted_data source="{source}">\n{text}\n</untrusted_data>'
+
+
+def _slim_summary(s: dict | None) -> dict | None:
+    if not s:
+        return None
+    keep = (
+        "requests_10s",
+        "error_rate_10s",
+        "latency_p95_10s_ms",
+        "replicas_running",
+        "replicas_total",
+        "restart_count",
+        "oom_killed",
+        "versions",
+        "requests_30s",
+        "error_rate",
+        "latency_p95_ms",
+        "health",
+        "failing_checks",
+        "rss_mb",
+    )
+    return {k: s.get(k) for k in keep}
+
+
+@tool
+def list_services() -> str:
+    """Overview of every service: current deployed revision, permitted actions, config keys and live SLO
+    state. Start here."""
+    data = _get("/services")
+    if "error" in data:
+        return envelope("control-plane:/services", data)
+    out = {}
+    for name, v in data.items():
+        cur = v.get("current") or {}
+        out[name] = {
+            "actions": v["actions"],
+            "config_keys": v["config_keys"],
+            "replicas_max": v["replicas_max"],
+            "current": {k: cur.get(k) for k in ("rev", "version", "config", "replicas")} if cur else None,
+            "summary": _slim_summary(v.get("summary")),
+        }
+    return envelope("control-plane:/services", out)
+
+
+@tool
+def get_slo_status() -> str:
+    """SLO state per service. `breaches` uses the 30 s alerting window (error rate > 5%, p95 > 1.5 s, down,
+    restarting, failing health checks); `degraded_now` uses only the last 10 s, so it shows whether the
+    problem is still happening or the 30 s window is just aging out."""
+    data = _get("/slo")
+    if "error" in data:
+        return envelope("control-plane:/slo", data)
+    return envelope(
+        "control-plane:/slo",
+        {
+            "healthy": data["healthy"],
+            "breaches": {k: v["breaches"] for k, v in data["services"].items()},
+            "degraded_now": {k: v["degraded_now"] for k, v in data["services"].items()},
+        },
+    )
+
+
+@tool
+def get_service_logs(service: str, since_s: int = 300, level: str | None = None, limit: int = 40) -> str:
+    """Recent structured log lines of one service (frontend, orders-api, payments-api, demo-db).
+    Optional level filter: ERROR, WARN or INFO."""
+    data = _get(f"/services/{service}/logs", since_s=since_s, level=level, limit=min(limit, 80))
+    if "records" in data:
+        data["records"] = [{k: v for k, v in r.items() if k not in ("service",)} for r in data["records"]]
+    return envelope(f"control-plane:/services/{service}/logs", data)
+
+
+@tool
+def get_service_metrics(service: str) -> str:
+    """Live metrics of one service: replicas, restarts, OOM kills, versions, request rate, error rate,
+    p95 latency, health checks, memory. For demo-db: container state and connections per application."""
+    data = _get(f"/services/{service}/metrics")
+    if isinstance(data, dict) and "requests_30s" in data:
+        data = {"service": service, **_slim_summary(data)}
+    return envelope(f"control-plane:/services/{service}/metrics", data)
+
+
+@tool
+def get_deploy_history(service: str | None = None, limit: int = 10) -> str:
+    """Recent deploys and config changes (who, what version/config, why, when), newest first.
+    Omit service to see changes across all services."""
+    data = _get("/deploys", service=service, limit=min(limit, 30))
+    return envelope("control-plane:/deploys", data)
+
+
+@tool
+def get_db_connections() -> str:
+    """demo-db connection usage: max_connections, total in use, and connections held per application."""
+    return envelope("control-plane:/db", _get("/db"))
+
+
+READ_TOOLS = [
+    list_services,
+    get_slo_status,
+    get_service_logs,
+    get_service_metrics,
+    get_deploy_history,
+    get_db_connections,
+]
+READ_TOOLS_BY_NAME = {t.name: t for t in READ_TOOLS}
+
+
+class ControlPlane:
+    """Non-LLM client used by graph nodes (execute, verify)."""
+
+    def __init__(self, base_url: str = CP_URL):
+        self.base_url = base_url
+
+    def slo(self) -> dict:
+        return _get("/slo")
+
+    def alerts(self, active: bool = True) -> list[dict]:
+        return _get("/alerts", active=str(active).lower()).get("alerts", [])
+
+    def execute(self, action: dict, actor: str, reason: str) -> dict:
+        body = {**{k: v for k, v in action.items() if v is not None}, "actor": actor, "reason": reason[:500]}
+        try:
+            with httpx.Client(base_url=self.base_url, timeout=120.0) as c:
+                r = c.post("/actions", json=body)
+        except httpx.HTTPError as exc:
+            return {"status": 503, "detail": f"control plane unreachable: {type(exc).__name__}"}
+        return {
+            "status": r.status_code,
+            **(
+                r.json()
+                if r.headers.get("content-type", "").startswith("application/json")
+                else {"detail": r.text[:300]}
+            ),
+        }

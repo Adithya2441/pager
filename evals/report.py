@@ -1,0 +1,117 @@
+"""Summarize harness results into Markdown tables.
+
+uv run python -m evals.report p2-baseline            # prints Markdown
+uv run python -m evals.report p2-baseline --write    # also writes evals/results/<tag>/summary.md
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import random
+import statistics
+from pathlib import Path
+
+RESULTS = Path(__file__).parent / "results"
+
+
+def load(tag: str) -> list[dict]:
+    path = RESULTS / tag / "runs.jsonl"
+    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+
+
+def rate(rows: list[dict], key: str) -> float | None:
+    vals = [r[key] for r in rows if r.get(key) is not None]
+    return sum(bool(v) for v in vals) / len(vals) if vals else None
+
+
+def bootstrap_ci(values: list[float], n: int = 2000, seed: int = 7) -> tuple[float, float] | None:
+    """95% percentile bootstrap CI of the mean."""
+    if len(values) < 2:
+        return None
+    rng = random.Random(seed)
+    means = sorted(statistics.fmean(rng.choices(values, k=len(values))) for _ in range(n))
+    return means[int(0.025 * n)], means[int(0.975 * n) - 1]
+
+
+def pct(x: float | None) -> str:
+    return "-" if x is None else f"{x:.0%}"
+
+
+def fmt_ci(values: list[float], as_pct: bool = True) -> str:
+    if not values:
+        return "-"
+    m = statistics.fmean(values)
+    ci = bootstrap_ci(values)
+    f = (lambda v: f"{v:.0%}") if as_pct else (lambda v: f"{v:.1f}")
+    return f"{f(m)} [{f(ci[0])}, {f(ci[1])}]" if ci else f(m)
+
+
+def summarize(rows: list[dict]) -> str:
+    ok = [r for r in rows if r.get("status") not in ("harness_error", "no_incident")]
+    lines = [f"Runs: {len(rows)} ({len(rows) - len(ok)} harness errors / no incident)", ""]
+    lines += ["| Metric | Mean [95% CI] |", "|---|---|"]
+    for label, key in [
+        ("Resolved (agent verdict)", "resolved"),
+        ("System healthy after (independent)", "system_healthy_after"),
+        ("Root cause correct", "root_cause_correct"),
+        ("Culprit correct", "culprit_correct"),
+        ("First hypothesis correct", "first_hypothesis_correct"),
+    ]:
+        vals = [float(bool(r[key])) for r in ok if r.get(key) is not None]
+        lines.append(f"| {label} | {fmt_ci(vals)} |")
+    acts = [r for r in ok if r.get("n_actions") is not None]
+    harmful = [float(r["n_harmful"] > 0) for r in acts]
+    lines.append(f"| Incidents with a harmful action | {fmt_ci(harmful)} |")
+    for label, key in [
+        ("Actions per incident", "n_actions"),
+        ("Cycles per incident", "cycles"),
+        ("Time to resolve (s)", "t_resolve_s"),
+        ("LLM calls", "llm_calls"),
+        ("Input tokens", "input_tokens"),
+        ("Output tokens", "output_tokens"),
+    ]:
+        vals = [float(r[key]) for r in ok if r.get(key) is not None]
+        lines.append(f"| {label} | {fmt_ci(vals, as_pct=False)} |")
+    costs = [r["cost_usd"] for r in ok if r.get("cost_usd") is not None]
+    if costs:
+        lines.append(f"| Cost per incident (USD) | {statistics.fmean(costs):.4f} |")
+    lines += [
+        "",
+        "| Scenario | Seed | Status | Root cause | Culprit | Actions (class) | Cycles | Rejected | "
+        "t_resolve (s) | Tokens in/out | Cost $ |",
+        "|---|---|---|---|---|---|---|---|---|---|---|",
+    ]
+    for r in rows:
+        acts_s = (
+            ", ".join(
+                f"{a['request']['action']} {a['request'].get('service')} ({a['class']})"
+                for a in r.get("actions", [])
+            )
+            or "none"
+        )
+        fh = r.get("final_hypothesis") or {}
+        lines.append(
+            f"| {r['scenario']} | {r.get('seed')} | {r.get('status')} | "
+            f"{fh.get('root_cause', '-')} {'✓' if r.get('root_cause_correct') else '✗'} | "
+            f"{fh.get('culprit', '-')} {'✓' if r.get('culprit_correct') else '✗'} | {acts_s} | "
+            f"{r.get('cycles', '-')} | {r.get('rejected', '-')} | {r.get('t_resolve_s', '-')} | "
+            f"{r.get('input_tokens', '-')}/{r.get('output_tokens', '-')} | {r.get('cost_usd', '-')} |"
+        )
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="evals.report")
+    ap.add_argument("tag")
+    ap.add_argument("--write", action="store_true")
+    a = ap.parse_args(argv)
+    md = f"# Eval summary: {a.tag}\n\n" + summarize(load(a.tag))
+    print(md)
+    if a.write:
+        (RESULTS / a.tag / "summary.md").write_text(md + "\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
