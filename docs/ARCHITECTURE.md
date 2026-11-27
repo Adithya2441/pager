@@ -39,12 +39,19 @@ The control plane is the only process with the Docker socket. Its API has three 
 | Admin | `/admin/*` (deploy, stop, fault, loadgen, reset, log) | `chaos.py`, eval harness | `CHAOS_TOKEN`, never given to agents |
 
 **Scope (G2).** Scope is enforced at two layers:
-1. `control_plane/scope.py` validates every write against the catalogue in `specs.py`: which service, which action, which config keys, the replica bounds, and the shape of the value.
+1. `control_plane/scope.py` validates every write against the catalogue in `specs.py`: which service, which action, which config keys, and the replica bounds. Each config key also has its own value rule (`ConfigRule`: integer range, fixed choices, or hostname), so in-scope keys can't be set to values that crash or wedge a service (e.g. `MAX_CONCURRENCY=0`).
 2. `docker_ops.py` re-checks the `pager.demo=true` label on every container it touches.
 
 pager-db, the control plane, the dashboard and the agents aren't in the catalogue, so they can't be targeted.
 
 **State.** Deploy revisions (immutable and append-only; a rollback is a new revision), the action audit log and alerts are kept in SQLite. The file lives on the control plane's own Docker volume, with WAL mode and a single writer.
+
+**Mutations.**
+- **One lock.** All writes (agent actions, admin deploys, resets) are serialized by one lock.
+- **Two phases.** The new revision is built (`Store.next`) and its containers started, and only then is it recorded (`Store.commit`). If Docker fails, the previous revision's containers are put back and nothing is recorded. The attempt is still written to the audit log as `failed`.
+- **Rollback semantics.** A rollback with no target goes to the newest earlier revision that was not already undone and differs from what is running. The revisions it undoes are marked `superseded`, so:
+  - a second rollback never redeploys the bad version it just removed;
+  - a rollback after an intermediate config change undoes one step at a time.
 
 **Monitor.** Every 5 s the monitor probes each replica's `/metrics` and `/health` and reads the Docker state. It then evaluates these SLOs:
 - error rate > 5% (with at least 10 requests);
@@ -53,7 +60,12 @@ pager-db, the control plane, the dashboard and the agents aren't in the catalogu
 - restart count went up;
 - a failing health check.
 
-An alert opens after 2 consecutive breaching probes and resolves after 3 clean ones. Open alerts are POSTed to `ALERT_WEBHOOK_URL` (the Commander, from P2).
+An alert opens after 2 consecutive breaching probes and resolves after 3 clean ones.
+- **Restarts and OOM.** A container restart stays a breach for 60 s, and an OOM-kill is always a breach. Without this, a crash loop (restart about every 30 s) would never produce 2 breaching probes in a row.
+- **Resets.** During an admin reset the monitor is paused and its open alerts are resolved, so deliberate container recreation never pages anyone.
+- **Webhook.** Open alerts are POSTed to `ALERT_WEBHOOK_URL` (the Commander, from P2).
+
+**Database roles.** The app services connect as `app`, which is **not** a superuser. `monitor` has `pg_use_reserved_connections`. When a connection leak (S03/S09) exhausts the 40 slots, `/db` can therefore still report connections per application, which is the key evidence for diagnosis.
 
 ## Fault scenarios *(P1)*
 

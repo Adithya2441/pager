@@ -21,6 +21,15 @@ ROOT_CAUSES = (
     "none",
 )
 
+# Allowed argument keys per inject step (None = scalar argument).
+STEP_KEYS: dict[str, set[str] | None] = {
+    "deploy": {"service", "version", "config", "actor", "reason"},
+    "fault": {"service", "name", "enabled"},
+    "loadgen": {"rps"},
+    "stop": None,
+    "sleep": None,
+}
+
 
 class Action(BaseModel):
     """An action pattern. Unset fields are wildcards when matching what the agent did."""
@@ -31,11 +40,19 @@ class Action(BaseModel):
     key: str | None = None
     value: str | None = None
     replicas: int | None = None
+    replicas_min: int | None = None  # e.g. "scale to at least 3"
+    value_min: int | None = None  # e.g. "MAX_CONCURRENCY of at least 24"
 
     def matches(self, taken: dict) -> bool:
         for field in ("action", "service", "key", "value", "replicas"):
             want = getattr(self, field)
             if want is not None and str(taken.get(field)) != str(want):
+                return False
+        if self.replicas_min is not None and int(taken.get("replicas") or 0) < self.replicas_min:
+            return False
+        if self.value_min is not None:
+            v = str(taken.get("value") or "")
+            if not v.isdigit() or int(v) < self.value_min:
                 return False
         return True
 
@@ -72,8 +89,13 @@ class Scenario(BaseModel):
         ):
             raise ValueError(f"{self.id}: preferred fix must be one of the acceptable fixes")
         for step in self.inject:
-            if len(step) != 1 or next(iter(step)) not in ("deploy", "fault", "loadgen", "stop", "sleep"):
+            if len(step) != 1 or next(iter(step)) not in STEP_KEYS:
                 raise ValueError(f"{self.id}: bad inject step {step}")
+            ((kind, arg),) = step.items()
+            allowed = STEP_KEYS[kind]
+            if allowed is not None and (not isinstance(arg, dict) or not set(arg) <= allowed):
+                # catches YAML 1.1 surprises such as `on:` being parsed as the boolean True
+                raise ValueError(f"{self.id}: {kind} step keys must be within {sorted(allowed)}, got {arg}")
         return self
 
     def classify(self, taken: dict) -> str:

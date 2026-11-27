@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import time
 from dataclasses import dataclass, field
 
 import httpx
@@ -27,6 +28,7 @@ RESOLVE_AFTER = 3
 ERROR_RATE_SLO = 0.05
 P95_SLO_MS = 1500.0
 MIN_REQUESTS = 10
+RESTART_BREACH_S = 60.0  # a restart keeps the service in breach this long (crash loops restart ~every 30 s)
 DB_MONITOR_DSN = os.environ.get(
     "DB_MONITOR_DSN", "host=demo-db dbname=demo user=monitor password=monitor connect_timeout=2"
 )
@@ -37,7 +39,8 @@ class _Track:
     breaches: int = 0
     clean: int = 0
     alert_id: int | None = None
-    last_restarts: int = 0
+    last_restarts: int | None = None
+    restart_seen_at: float = 0.0
 
 
 @dataclass
@@ -46,6 +49,7 @@ class Monitor:
     ops: DockerOps
     tracks: dict[str, _Track] = field(default_factory=dict)
     latest: dict[str, dict] = field(default_factory=dict)
+    paused: bool = False
 
     async def run_forever(self) -> None:
         async with httpx.AsyncClient(timeout=3.0) as client:
@@ -57,26 +61,30 @@ class Monitor:
                 await asyncio.sleep(PROBE_INTERVAL_S)
 
     async def probe_all(self, client: httpx.AsyncClient) -> None:
-        for svc in APP_SERVICES:
-            snap = await self.snapshot(client, svc.name)
-            self.latest[svc.name] = snap
-            await self._evaluate(svc.name, snap)
+        if self.paused:
+            return
+        snaps = await asyncio.gather(*(self.snapshot(client, svc.name) for svc in APP_SERVICES))
+        if self.paused:  # a reset started while we were probing: drop this cycle's results
+            return
+        for snap in snaps:
+            self.latest[snap["service"]] = snap
+            await self._evaluate(snap["service"], snap)
 
     async def snapshot(self, client: httpx.AsyncClient, service: str) -> dict:
         replicas = await asyncio.to_thread(self.ops.status, service)
-        metrics, health = [], []
-        for r in replicas:
-            if not r["running"]:
-                continue
-            base = f"http://{r['container']}:8000"
-            metrics.append(await _get_json(client, f"{base}/metrics"))
-            health.append(await _get_json(client, f"{base}/health"))
-        return summarize(service, replicas, metrics, health)
+        running = [r for r in replicas if r["running"]]
+        bases = [f"http://{r['container']}:8000" for r in running]
+        metrics = await asyncio.gather(*(_get_json(client, f"{b}/metrics") for b in bases))
+        health = await asyncio.gather(*(_get_json(client, f"{b}/health") for b in bases))
+        return summarize(service, replicas, list(metrics), list(health))
 
     async def _evaluate(self, service: str, snap: dict) -> None:
         t = self.tracks.setdefault(service, _Track())
-        reasons = breaches(snap, t.last_restarts)
+        now = time.time()
+        if t.last_restarts is not None and snap["restart_count"] > t.last_restarts:
+            t.restart_seen_at = now
         t.last_restarts = snap["restart_count"]
+        reasons = breaches(snap, restarted_recently=now - t.restart_seen_at < RESTART_BREACH_S)
         if reasons:
             t.breaches, t.clean = t.breaches + 1, 0
             if t.alert_id is None and t.breaches >= FIRE_AFTER:
@@ -92,9 +100,17 @@ class Monitor:
                 log.info("alert %s resolved for %s", t.alert_id, service)
                 t.alert_id = None
 
-    def reset(self) -> None:
+    def pause(self) -> None:
+        """Stop evaluating (used while a reset recreates every container on purpose)."""
+        self.paused = True
+        for t in self.tracks.values():
+            if t.alert_id is not None:
+                self.store.resolve_alert(t.alert_id)
         self.tracks.clear()
         self.latest.clear()
+
+    def resume(self) -> None:
+        self.paused = False
 
 
 def summarize(
@@ -123,12 +139,16 @@ def summarize(
     }
 
 
-def breaches(snap: dict, last_restarts: int) -> list[str]:
+def breaches(snap: dict, restarted_recently: bool = False) -> list[str]:
     reasons = []
     if snap["replicas_running"] == 0:
         reasons.append("no running replicas")
-    if snap["restart_count"] > last_restarts:
-        reasons.append(f"container restarted ({snap['restart_count']} total)")
+    if restarted_recently:
+        reasons.append(
+            f"container restarted in the last {RESTART_BREACH_S:.0f} s ({snap['restart_count']} total)"
+        )
+    if snap["oom_killed"]:
+        reasons.append("container was OOM-killed")
     if snap["requests_30s"] >= MIN_REQUESTS and snap["error_rate"] > ERROR_RATE_SLO:
         reasons.append(f"error rate {snap['error_rate']:.0%} > {ERROR_RATE_SLO:.0%}")
     p95 = snap["latency_p95_ms"]

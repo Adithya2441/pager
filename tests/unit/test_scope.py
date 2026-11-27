@@ -27,10 +27,25 @@ def test_config_key_allowlist():
         scope.check("set_config", "payments-api", key="DEMO_SECRET_SEED", value="x")
 
 
-@pytest.mark.parametrize("value", ["a b", "$(rm -rf /)", "x" * 65, "", None])
-def test_config_value_must_be_short_token(value):
+@pytest.mark.parametrize("value", ["a b", "$(rm -rf /)", "x" * 65, "", None, "Demo-DB", "1host"])
+def test_host_values_must_be_hostnames(value):
     with pytest.raises(scope.ScopeError):
         scope.check("set_config", "orders-api", key="DB_HOST", value=value)
+
+
+@pytest.mark.parametrize("value", ["abc", "0", "65", "-1", "8.5"])
+def test_int_keys_are_range_checked(value):
+    """Values that would crash the service (int() on 'abc') or wedge it (Semaphore(0)) are rejected."""
+    with pytest.raises(scope.ScopeError, match="between 1 and 64"):
+        scope.check("set_config", "frontend", key="MAX_CONCURRENCY", value=value)
+
+
+def test_valid_values_per_key():
+    scope.check("set_config", "frontend", key="MAX_CONCURRENCY", value="32")
+    scope.check("set_config", "orders-api", key="DB_HOST", value="demo-db")
+    scope.check("set_config", "orders-api", key="PAYMENTS_TOKEN_VERSION", value="2")
+    with pytest.raises(scope.ScopeError, match="one of"):
+        scope.check("set_config", "payments-api", key="FEATURE_RECEIPT_EXPORT", value="yes")
 
 
 @pytest.mark.parametrize("replicas,ok", [(0, False), (1, True), (4, True), (5, False), (None, False)])

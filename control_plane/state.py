@@ -2,6 +2,8 @@
 
 Single writer (the control plane process), local disk, WAL mode. Each deploy or config change is a
 new immutable revision; rollback re-applies an earlier revision as a new one, like a real deploy tool.
+A rollback marks every revision it undid as superseded, so a second rollback never lands on the bad
+deploy it just removed.
 """
 
 from __future__ import annotations
@@ -23,6 +25,7 @@ create table if not exists revisions (
   actor text not null,
   reason text not null,
   ts real not null,
+  superseded integer not null default 0,
   unique(service, rev)
 );
 create table if not exists actions (
@@ -76,6 +79,9 @@ class Store:
         self._db = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
         self._db.execute("pragma journal_mode=wal")
         self._db.executescript(SCHEMA)
+        cols = {r[1] for r in self._db.execute("pragma table_info(revisions)")}
+        if "superseded" not in cols:  # volumes created before the column existed
+            self._db.execute("alter table revisions add column superseded integer not null default 0")
 
     # --- revisions ---------------------------------------------------------------------------
 
@@ -104,19 +110,64 @@ class Store:
         rows = self._db.execute(sql + " order by ts desc, id desc limit ?", (*args, limit)).fetchall()
         return [r for r in map(_rev, rows) if r]
 
+    def next(
+        self, service: str, version: str, config: dict[str, str], replicas: int, actor: str, reason: str
+    ) -> Revision:
+        """Build (but do not record) the next revision; record it with commit() once it is running."""
+        cur = self.current(service)
+        rev = (cur.rev + 1) if cur else 1
+        return Revision(service, rev, version, dict(config), replicas, actor, reason, time.time())
+
+    def commit(self, r: Revision, supersedes_after: int | None = None) -> Revision:
+        """Record a revision. With supersedes_after=N, revisions N+1..current are marked superseded."""
+        with self._lock:
+            self._db.execute("begin")
+            try:
+                if supersedes_after is not None:
+                    self._db.execute(
+                        "update revisions set superseded=1 where service=? and rev>?",
+                        (r.service, supersedes_after),
+                    )
+                self._db.execute(
+                    "insert into revisions(service, rev, version, config, replicas, actor, reason, ts) "
+                    "values (?,?,?,?,?,?,?,?)",
+                    (
+                        r.service,
+                        r.rev,
+                        r.version,
+                        json.dumps(r.config, sort_keys=True),
+                        r.replicas,
+                        r.actor,
+                        r.reason,
+                        r.ts,
+                    ),
+                )
+                self._db.execute("commit")
+            except Exception:
+                self._db.execute("rollback")
+                raise
+        return r
+
     def append(
         self, service: str, version: str, config: dict[str, str], replicas: int, actor: str, reason: str
     ) -> Revision:
-        with self._lock:
-            cur = self.current(service)
-            rev = (cur.rev + 1) if cur else 1
-            ts = time.time()
-            self._db.execute(
-                "insert into revisions(service, rev, version, config, replicas, actor, reason, ts) "
-                "values (?,?,?,?,?,?,?,?)",
-                (service, rev, version, json.dumps(config, sort_keys=True), replicas, actor, reason, ts),
-            )
-            return Revision(service, rev, version, dict(config), replicas, actor, reason, ts)
+        return self.commit(self.next(service, version, config, replicas, actor, reason))
+
+    def rollback_target(self, service: str) -> Revision | None:
+        """Newest earlier revision that was not undone and differs from what is running now."""
+        cur = self.current(service)
+        if cur is None:
+            return None
+        rows = self._db.execute(
+            "select service, rev, version, config, replicas, actor, reason, ts from revisions "
+            "where service=? and rev<? and superseded=0 order by rev desc",
+            (service, cur.rev),
+        ).fetchall()
+        for row in rows:
+            r = _rev(row)
+            if r and (r.version, r.config) != (cur.version, cur.config):
+                return r
+        return None
 
     def reset(self) -> None:
         with self._lock:

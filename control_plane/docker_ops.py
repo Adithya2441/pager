@@ -33,8 +33,7 @@ class DockerOps:
 
     def status(self, service: str) -> list[dict]:
         out = []
-        for c in self.containers(service):
-            c.reload()
+        for c in self.containers(service):  # list() already inspected each container
             st = c.attrs["State"]
             out.append(
                 {

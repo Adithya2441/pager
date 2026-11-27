@@ -13,8 +13,8 @@ from chaos.scenario import load_all
 pytestmark = pytest.mark.live
 
 
-@pytest.mark.skipif(not os.environ.get("CHAOS_TOKEN"), reason="needs .env with CHAOS_TOKEN")
+@pytest.mark.skipif(os.environ.get("PAGER_LIVE") != "1", reason="live stack test; set PAGER_LIVE=1")
 @pytest.mark.parametrize("sc", load_all(), ids=lambda s: s.id)
 def test_scenario_round_trip(sc):
     with chaos._client() as c:
-        assert chaos.gate(c, [sc])
+        assert chaos.gate(c, [sc], final_reset=False)

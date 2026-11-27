@@ -17,6 +17,7 @@ class Rate:
     rps = BASE_RPS
     sent = 0
     ok = 0
+    inflight: set[asyncio.Task] = set()  # keep references so in-flight requests are not GC'd
 
 
 app = FastAPI()
@@ -38,7 +39,9 @@ async def _loop() -> None:
             t0 = time.perf_counter()
             if Rate.rps > 0:
                 Rate.sent += 1
-                asyncio.create_task(_one(client))
+                task = asyncio.create_task(_one(client))
+                Rate.inflight.add(task)
+                task.add_done_callback(Rate.inflight.discard)
             await asyncio.sleep(max(0.0, 1 / max(Rate.rps, 0.1) - (time.perf_counter() - t0)))
 
 

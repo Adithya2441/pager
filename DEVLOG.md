@@ -33,3 +33,17 @@ Raw daily notes. Source material for PROCESS_LOG.md, which Adithya writes person
 - 57 unit tests (scope, state, monitor SLO logic, scenario schema/consistency).
 - Issue: `create_endpoint_config(aliases=...)` at container creation, instead of disconnect/reconnect, to give scaled replicas one DNS alias.
 - Issue: S10 alerts can resolve before injection finishes, so the gate looks for alerts opened after injection started, not just active ones.
+- Independent code review (/code-review high) of PR #1 found 10 issues; all are fixed, each with a unit test:
+  1. A second rollback re-deployed the bad version. Now superseded revisions + `rollback_target()`.
+  2. Docker errors left a recorded-but-not-running revision and no audit entry. Now two-phase `next()`/`commit()` with restore of the previous revision.
+  3. Concurrent actions could race. Now one mutation lock.
+  4. The app services were DB superusers, which let them consume the monitor's reserved slots. Now a non-superuser `app` role.
+  5. A restart was a breach for one probe only, so crash loops never alerted. Now restarts stay a breach for 60 s, plus OOM-killed is a breach.
+  6. `make down` order was wrong.
+  7. Time-to-alert included the reset. Now measured from injection.
+  8. Config values were only shape-checked. Now per-key `ConfigRule`s, plus thresholds in the S08 ground truth.
+  9. A reset paged the Commander. The monitor now pauses during resets.
+  10. demo-db metrics probed a non-existent HTTP port.
+- Mistake I made: plain `pytest` collected the live gate test (loading .env exposed CHAOS_TOKEN) and ran a second gate concurrently with the background one. Fix: `addopts = -m 'not live'` plus explicit `PAGER_LIVE=1`. I discarded that gate run and reran it after the fixes.
+- Gate run 1 after the fixes: 9/10. S10 never self-healed. Root cause: YAML 1.1 parses the key `on:` as boolean True, so `{on: false}` never reached the stall hook and the stall stayed on. Fix: key renamed to `enabled`, plus the scenario validator now checks the allowed argument keys of every inject step (regression test included). S10 alone then passed (detect 12.5 s, healthy 74.5 s).
+- Observation for the eval design: in S01/S04/S06/S07/S08 the first alert is on `frontend`, the symptom, not on the culprit. The agent has to trace downstream, which is exactly what the Analyst over A2A is for.

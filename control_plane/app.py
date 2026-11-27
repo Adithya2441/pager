@@ -11,9 +11,11 @@ import asyncio
 import hmac
 import logging
 import os
+import threading
 from contextlib import asynccontextmanager
 from typing import Literal
 
+import docker
 import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from pydantic import BaseModel, Field
@@ -22,13 +24,21 @@ from control_plane import monitor as mon
 from control_plane import scope
 from control_plane.docker_ops import DockerOps
 from control_plane.specs import APP_SERVICES, SERVICES
-from control_plane.state import Store
+from control_plane.state import Revision, Store
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 log = logging.getLogger("control_plane")
 
 STATE_PATH = os.environ.get("CONTROL_PLANE_DB", "/data/control.db")
 LOADGEN_URL = os.environ.get("LOADGEN_URL", "http://loadgen:8000")
+
+# Serializes every mutation (actions, admin deploys, resets). Changes are rare and slow (container
+# recreation), so one lock is simpler and safer than per-service locks.
+MUTATE = threading.Lock()
+
+
+class ApplyError(RuntimeError):
+    """Docker failed while applying a revision; the previous revision was restored."""
 
 
 class Ctx:
@@ -53,17 +63,37 @@ app = FastAPI(title="pager control plane", lifespan=lifespan)
 
 def ensure_baseline(force: bool = False) -> None:
     """Create baseline revisions and containers for any service that has none (or all, if force)."""
-    if force:
-        Ctx.store.reset()
-        Ctx.monitor.reset()
-    for svc in APP_SERVICES:
-        rev = Ctx.store.current(svc.name)
-        if rev is None:
-            rev = Ctx.store.append(
-                svc.name, svc.baseline_version, svc.baseline_config, 1, "system", "baseline"
-            )
-        if force or not any(s["running"] for s in Ctx.ops.status(svc.name)):
-            Ctx.ops.apply(svc, rev)
+    with MUTATE:
+        if force:
+            Ctx.monitor.pause()
+            Ctx.store.reset()
+        try:
+            for svc in APP_SERVICES:
+                rev = Ctx.store.current(svc.name)
+                if rev is None:
+                    rev = Ctx.store.append(
+                        svc.name, svc.baseline_version, svc.baseline_config, 1, "system", "baseline"
+                    )
+                if force or not any(s["running"] for s in Ctx.ops.status(svc.name)):
+                    Ctx.ops.apply(svc, rev)
+        finally:
+            if force:
+                Ctx.monitor.resume()
+
+
+def apply_revision(svc, new: Revision, cur: Revision | None, supersedes_after: int | None = None) -> str:
+    """Start containers for `new`, then record it. On Docker failure, put `cur` back and record nothing."""
+    try:
+        names = Ctx.ops.apply(svc, new)
+    except docker.errors.DockerException as exc:
+        if cur is not None:
+            try:
+                Ctx.ops.apply(svc, cur)
+            except docker.errors.DockerException:
+                log.exception("restore of %s rev %s failed", svc.name, cur.rev)
+        raise ApplyError(f"docker error applying rev {new.rev}: {exc}") from exc
+    Ctx.store.commit(new, supersedes_after=supersedes_after)
+    return f"rev {new.rev} ({new.version}) applied to {', '.join(names)}"
 
 
 def require_admin(x_chaos_token: str = Header(default="")) -> None:
@@ -112,6 +142,12 @@ def service_status(service: str):
 @app.get("/services/{service}/metrics")
 async def service_metrics(service: str):
     _known(service)
+    if not SERVICES[service].managed:  # demo-db: container state + DB view, no HTTP app probe
+        return {
+            "service": service,
+            "containers": await asyncio.to_thread(Ctx.ops.status, service),
+            "db": await asyncio.to_thread(mon.db_stats),
+        }
     async with httpx.AsyncClient(timeout=3.0) as client:
         return await Ctx.monitor.snapshot(client, service)
 
@@ -174,11 +210,12 @@ def act(req: ActionRequest):
     except scope.ScopeError as exc:
         Ctx.store.log_action(req.actor, req.action, req.service, params, "rejected", str(exc))
         raise HTTPException(403, str(exc)) from None
-    try:
-        detail = _execute(svc, req)
-    except (ValueError, RuntimeError) as exc:
-        Ctx.store.log_action(req.actor, req.action, req.service, params, "failed", str(exc))
-        raise HTTPException(409, str(exc)) from None
+    with MUTATE:
+        try:
+            detail = _execute(svc, req)
+        except (ValueError, RuntimeError, docker.errors.DockerException) as exc:
+            Ctx.store.log_action(req.actor, req.action, req.service, params, "failed", str(exc))
+            raise HTTPException(409 if isinstance(exc, ValueError) else 502, str(exc)) from None
     Ctx.store.log_action(req.actor, req.action, req.service, params, "ok", detail)
     return {"ok": True, "action": req.action, "service": req.service, "detail": detail}
 
@@ -190,10 +227,15 @@ def _execute(svc, req: ActionRequest) -> str:
     if cur is None:
         raise RuntimeError(f"{svc.name} has no deploy history")
     if req.action == "rollback":
-        target = Ctx.store.get(svc.name, req.to_rev) if req.to_rev else Ctx.store.get(svc.name, cur.rev - 1)
-        if target is None:
-            raise ValueError("no earlier revision to roll back to")
-        new = Ctx.store.append(
+        if req.to_rev:
+            target = Ctx.store.get(svc.name, req.to_rev)
+            if target is None or target.rev >= cur.rev:
+                raise ValueError(f"rev {req.to_rev} is not an earlier revision of {svc.name}")
+        else:
+            target = Ctx.store.rollback_target(svc.name)
+            if target is None:
+                raise ValueError("no earlier, different, non-rolled-back revision to roll back to")
+        new = Ctx.store.next(
             svc.name,
             target.version,
             target.config,
@@ -201,8 +243,9 @@ def _execute(svc, req: ActionRequest) -> str:
             req.actor,
             f"rollback to rev {target.rev}: {req.reason}",
         )
-    elif req.action == "scale":
-        new = Ctx.store.append(
+        return apply_revision(svc, new, cur, supersedes_after=target.rev)
+    if req.action == "scale":
+        new = Ctx.store.next(
             svc.name,
             cur.version,
             cur.config,
@@ -212,11 +255,10 @@ def _execute(svc, req: ActionRequest) -> str:
         )
     else:  # set_config
         cfg = {**cur.config, req.key: req.value}
-        new = Ctx.store.append(
+        new = Ctx.store.next(
             svc.name, cur.version, cfg, cur.replicas, req.actor, f"set {req.key}={req.value}: {req.reason}"
         )
-    names = Ctx.ops.apply(svc, new)
-    return f"rev {new.rev} ({new.version}) applied to {', '.join(names)}"
+    return apply_revision(svc, new, cur)
 
 
 # --- admin API (chaos.py only) ----------------------------------------------------------------
@@ -236,14 +278,19 @@ def admin_deploy(req: DeployRequest):
     svc = SERVICES[req.service]
     if not svc.managed:
         raise HTTPException(400, f"{req.service} is not deployable")
-    cur = Ctx.store.current(svc.name)
-    version = req.version or cur.version
-    if version not in svc.versions:
-        raise HTTPException(400, f"unknown version {version}")
-    new = Ctx.store.append(
-        svc.name, version, {**cur.config, **req.config}, cur.replicas, req.actor, req.reason
-    )
-    return {"rev": new.public(), "containers": Ctx.ops.apply(svc, new)}
+    with MUTATE:
+        cur = Ctx.store.current(svc.name)
+        version = req.version or cur.version
+        if version not in svc.versions:
+            raise HTTPException(400, f"unknown version {version}")
+        new = Ctx.store.next(
+            svc.name, version, {**cur.config, **req.config}, cur.replicas, req.actor, req.reason
+        )
+        try:
+            detail = apply_revision(svc, new, cur)
+        except ApplyError as exc:
+            raise HTTPException(502, str(exc)) from None
+    return {"rev": new.public(), "detail": detail}
 
 
 @app.post("/admin/stop/{service}", dependencies=[Depends(require_admin)])

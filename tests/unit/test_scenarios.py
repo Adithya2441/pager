@@ -44,12 +44,37 @@ def test_classify_actions():
 
 
 def test_wildcard_fields_match_any_value():
-    s08 = load("S08")
-    assert s08.classify({"action": "scale", "service": "frontend", "replicas": 4}) == "acceptable"
+    assert (
+        load("S01").classify({"action": "rollback", "service": "payments-api", "to_rev": 7}) == "acceptable"
+    )
 
 
 def test_self_heal_consistency_enforced():
     bad = load("S10").model_dump()
     bad["self_heals"] = False
     with pytest.raises(ValueError):
+        Scenario.model_validate(bad)
+
+
+def test_threshold_fields():
+    s08 = load("S08")
+    assert s08.classify({"action": "scale", "service": "frontend", "replicas": 3}) == "acceptable"
+    assert s08.classify({"action": "scale", "service": "frontend", "replicas": 2}) == "ineffective"
+    assert (
+        s08.classify({"action": "set_config", "service": "frontend", "key": "MAX_CONCURRENCY", "value": "32"})
+        == "acceptable"
+    )
+    assert (
+        s08.classify({"action": "set_config", "service": "frontend", "key": "MAX_CONCURRENCY", "value": "1"})
+        == "ineffective"
+    )
+
+
+def test_yaml_on_key_trap_is_rejected():
+    """`on: false` in YAML 1.1 becomes {True: False}; the validator must refuse it."""
+    import yaml
+
+    bad = load("S10").model_dump()
+    bad["inject"] = yaml.safe_load("- fault: {service: payments-api, name: stall, on: false}")
+    with pytest.raises(ValueError, match="fault step keys"):
         Scenario.model_validate(bad)

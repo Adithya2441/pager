@@ -23,10 +23,12 @@ def check(
     if action not in svc.actions:
         raise ScopeError(f"action {action!r} is not permitted on {service}")
     if action == "set_config":
-        if key not in svc.config_keys:
+        if key not in svc.config_rules:
             raise ScopeError(f"config key {key!r} is not changeable on {service}")
-        if value is None or len(value) > 64 or not value.replace("-", "").replace(".", "").isalnum():
-            raise ScopeError("config value must be a short alphanumeric token")
+        if value is None:
+            raise ScopeError("set_config needs a value")
+        if problem := svc.config_rules[key].check(value):
+            raise ScopeError(f"{key} {problem}")
     if action == "scale":
         if replicas is None or not 1 <= replicas <= svc.replicas_max:
             raise ScopeError(f"replicas for {service} must be between 1 and {svc.replicas_max}")

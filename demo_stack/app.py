@@ -30,7 +30,7 @@ from psycopg_pool import AsyncConnectionPool
 SERVICE = os.environ.get("SERVICE_NAME", "frontend")
 VERSION = os.environ.get("APP_VERSION", "v1")
 DB_HOST = os.environ.get("DB_HOST", "demo-db")
-DB_DSN = f"host={DB_HOST} dbname=demo user=demo password=demo connect_timeout=2 application_name={SERVICE}"
+DB_DSN = f"host={DB_HOST} dbname=demo user=app password=app connect_timeout=2 application_name={SERVICE}"
 ORDERS_URL = os.environ.get("ORDERS_URL", "http://orders-api:8000")
 PAYMENTS_URL = os.environ.get("PAYMENTS_URL", "http://payments-api:8000")
 MAX_CONCURRENCY = int(os.environ.get("MAX_CONCURRENCY", "8"))

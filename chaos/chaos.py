@@ -22,6 +22,7 @@ import httpx
 from dotenv import load_dotenv
 
 from chaos.scenario import Scenario, load, load_all
+from control_plane.monitor import breaches
 
 load_dotenv()
 CP = os.environ.get("CONTROL_PLANE_URL", "http://127.0.0.1:7070")
@@ -43,7 +44,7 @@ def inject(c: httpx.Client, sc: Scenario) -> None:
             c.post("/admin/deploy", json=arg).raise_for_status()
         elif kind == "fault":
             c.post(
-                f"/admin/fault/{arg['service']}/{arg['name']}", params={"on": arg.get("on", True)}
+                f"/admin/fault/{arg['service']}/{arg['name']}", params={"on": arg["enabled"]}
             ).raise_for_status()
         elif kind == "loadgen":
             c.post("/admin/loadgen", json=arg).raise_for_status()
@@ -101,28 +102,20 @@ def wait_healthy(c: httpx.Client, timeout_s: float = 150, stable_s: float = 30) 
 
 
 def _clean(summary: dict | None) -> bool:
-    if not summary:
-        return False
-    return (
-        summary["replicas_running"] > 0
-        and summary["error_rate"] <= 0.05
-        and all(h == "ok" for h in summary["health"])
-        and (summary["latency_p95_ms"] or 0) <= 1500
-    )
+    return bool(summary) and not breaches(summary)  # same SLOs the monitor pages on
 
 
-def gate(c: httpx.Client, scenarios: list[Scenario]) -> bool:
+def gate(c: httpx.Client, scenarios: list[Scenario], final_reset: bool = True) -> bool:
     results = []
     for sc in scenarios:
         row = {"id": sc.id, "root_cause": sc.root_cause}
-        t0 = time.time()
         try:
             reset(c)
             t_inject = time.time()
             inject(c, sc)
             alert = wait_alert(c, sc.alert_services, since=t_inject)
             row["alert"] = f"{alert['service']}: {alert['reason']}"
-            row["t_alert_s"] = round(time.time() - t0, 1)
+            row["t_detect_s"] = round(alert["started"] - t_inject, 1)
             row["fix"] = (fix(c, sc) or {}).get("detail", "none (self-heals)")
             row["t_healthy_s"] = round(wait_healthy(c, stable_s=sc.verify_stable_s), 1)
             row["pass"] = True
@@ -132,7 +125,8 @@ def gate(c: httpx.Client, scenarios: list[Scenario]) -> bool:
         print(json.dumps(row), flush=True)
     passed = sum(r["pass"] for r in results)
     print(f"\nGATE: {passed}/{len(results)} scenarios passed")
-    reset(c)
+    if final_reset:
+        reset(c)
     return passed == len(results)
 
 

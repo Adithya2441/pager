@@ -4,7 +4,7 @@ test:        ; uv run pytest -q -m "not live"
 lint:        ; uv run ruff check . && uv run ruff format --check .
 fmt:         ; uv run ruff check . --fix && uv run ruff format .
 up:          ; docker compose up -d --build
-down:        ; docker compose down --remove-orphans && docker rm -f $$(docker ps -aq --filter label=pager.demo=true --filter label=pager.service) 2>/dev/null || true
+down:        ; ids=$$(docker ps -aq --filter label=pager.demo=true --filter label=pager.rev); [ -z "$$ids" ] || docker rm -f $$ids; docker compose down --remove-orphans
 logs:        ; docker compose logs -f control-plane
 reset:       ; uv run python -m chaos.chaos reset
 scenarios:   ; uv run python -m chaos.chaos list
