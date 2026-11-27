@@ -11,3 +11,10 @@ Raw daily notes. Source material for PROCESS_LOG.md, which Adithya writes person
   - Issue: qwen3 thinking text leaks into the A2A artifact. TODO: disable thinking for the local provider.
 - Spike `spikes/langgraph_tool_smoke.py`: LangGraph tool call on qwen3:14b works (~21 s).
 - AI tools: Claude Code (Opus 5.5) did the setup and spikes; plan in PLAN.md.
+- OpenAI Platform: $14.50 prepaid credit, auto-reload OFF. Key stored as OPENAI_API_KEY v2 in Secret Manager; `scripts/pull-secrets.sh` writes it to .env (mode 600) without echoing it.
+- Model choice: gpt-6-luna ($0.10 in / $0.50 out per 1M, from the OpenAI pricing page on 2026-11-27). Estimate is about $0.01/incident, so 100+ eval incidents fit easily. gpt-6.1-terra ($1/$5) is the upgrade path for the Commander if reasoning quality needs it.
+- Smoke tests on luna: LangGraph tool call 3.9 s; ADK over A2A 4.7 s with a clean artifact.
+  - Issue: gpt-6 models reject `temperature`. Fixed by sending it only when set.
+  - langchain-openai returns content blocks (Responses API); use `.text` when reading answers.
+- Ollama: `reasoning=False` on ChatOllama removes qwen3 thinking text (LangGraph 6.2 s). The ADK/LiteLLM path is still TODO for P3.
+- P0 gate PASSED: CI green (tests + gitleaks), OpenAI + Ollama tool calls OK, ADK A2A card + task lifecycle OK.
