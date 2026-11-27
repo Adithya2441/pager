@@ -1,0 +1,74 @@
+name: pager
+
+# Demo company network (managed services + demo-db + loadgen + control plane).
+# The agents will live on pager-core and reach the demo world only through the control plane.
+networks:
+  demo:
+    name: pager-demo
+  core:
+    name: pager-core
+
+volumes:
+  control-data:
+  demo-db-data:
+
+services:
+  demo-db:
+    image: postgres:17.7-alpine
+    command: ["postgres", "-c", "max_connections=40", "-c", "reserved_connections=3"]
+    environment:
+      POSTGRES_DB: demo
+      POSTGRES_USER: demo
+      POSTGRES_PASSWORD: demo
+    volumes:
+      - demo-db-data:/var/lib/postgresql/data
+      - ./demo_stack/db/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    labels:
+      pager.demo: "true"
+      pager.service: demo-db
+    networks: [demo]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U demo -d demo"]
+      interval: 2s
+      retries: 30
+
+  demo-image:
+    # Build-only target for the image the control plane runs for every app service.
+    build: ./demo_stack
+    image: pager-demo:dev
+    entrypoint: ["true"]
+    restart: "no"
+    networks: [demo]
+
+  loadgen:
+    image: pager-demo:dev
+    environment:
+      SERVICE_NAME: loadgen
+      APP_MODULE: loadgen:app
+      BASE_RPS: ${BASE_RPS:-4}
+    networks: [demo]
+    depends_on:
+      demo-image:
+        condition: service_completed_successfully
+
+  control-plane:
+    build:
+      context: .
+      dockerfile: control_plane/Dockerfile
+    image: pager-control-plane:dev
+    environment:
+      CHAOS_TOKEN: ${CHAOS_TOKEN:?set CHAOS_TOKEN in .env}
+      DEMO_SECRET_SEED: ${DEMO_SECRET_SEED:?set DEMO_SECRET_SEED in .env}
+      BASE_RPS: ${BASE_RPS:-4}
+      ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL:-}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - control-data:/data
+    ports:
+      - "127.0.0.1:7070:7070"
+    networks: [demo, core]
+    depends_on:
+      demo-db:
+        condition: service_healthy
+      demo-image:
+        condition: service_completed_successfully
