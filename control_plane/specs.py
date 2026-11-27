@@ -74,6 +74,7 @@ SERVICES: dict[str, ServiceDef] = {
         actions=frozenset({"restart", "rollback", "scale", "set_config"}),
         config_rules={"MAX_CONCURRENCY": INT_1_64},
         replicas_max=4,
+        versions=("v1", "v1.1"),  # v1.1 is a harmless UI bump (S09 red herring)
     ),
     "orders-api": ServiceDef(
         name="orders-api",

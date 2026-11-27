@@ -11,6 +11,7 @@ networks:
 volumes:
   control-data:
   demo-db-data:
+  pager-db-data:
 
 services:
   demo-db:
@@ -60,7 +61,7 @@ services:
       CHAOS_TOKEN: ${CHAOS_TOKEN:?set CHAOS_TOKEN in .env}
       DEMO_SECRET_SEED: ${DEMO_SECRET_SEED:?set DEMO_SECRET_SEED in .env}
       BASE_RPS: ${BASE_RPS:-4}
-      ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL:-}
+      ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL:-http://commander:8080/alerts}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - control-data:/data
@@ -72,3 +73,44 @@ services:
         condition: service_healthy
       demo-image:
         condition: service_completed_successfully
+
+  pager-db:
+    # The agents' system of record: LangGraph checkpoints, incidents, traces, LLM usage (+ pgvector, P4).
+    image: pgvector/pgvector:0.8.1-pg17
+    environment:
+      POSTGRES_DB: pager
+      POSTGRES_USER: pager
+      POSTGRES_PASSWORD: pager
+    volumes:
+      - pager-db-data:/var/lib/postgresql/data
+    ports:
+      - "127.0.0.1:5433:5432"
+    networks: [core]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U pager -d pager"]
+      interval: 2s
+      retries: 30
+
+  commander:
+    build:
+      context: .
+      dockerfile: commander/Dockerfile
+    image: pager-commander:dev
+    # Only what the Commander needs. No CHAOS_TOKEN, no Docker socket, no approval key.
+    environment:
+      LLM_PROVIDER: ${LLM_PROVIDER:-openai}
+      OPENAI_MODEL: ${OPENAI_MODEL:-gpt-6-luna}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OLLAMA_BASE_URL: http://host.docker.internal:11434
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen3:14b}
+      CONTROL_PLANE_URL: http://control-plane:7070
+      PAGER_DB_DSN: postgresql://pager:pager@pager-db:5432/pager
+      APPROVAL_MODE: auto
+    ports:
+      - "127.0.0.1:8080:8080"
+    networks: [core]
+    depends_on:
+      pager-db:
+        condition: service_healthy
+      control-plane:
+        condition: service_started

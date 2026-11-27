@@ -1,0 +1,83 @@
+"""LLM call helpers that record tokens and latency per call (cost analysis comes from llm_calls)."""
+
+from __future__ import annotations
+
+import time
+
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
+from pydantic import BaseModel
+
+from commander import db
+from commander.tools.control_plane import READ_TOOLS, READ_TOOLS_BY_NAME
+from common.llm import langchain_chat_model, resolve
+
+MAX_TOOL_CALLS = 10
+
+
+def _record(incident_id: str | None, node: str, msg: AIMessage, started: float) -> None:
+    cfg = resolve("commander")
+    usage = getattr(msg, "usage_metadata", None) or {}
+    db.record_llm_call(
+        incident_id,
+        "commander",
+        node,
+        cfg.provider,
+        cfg.model,
+        usage.get("input_tokens"),
+        usage.get("output_tokens"),
+        int((time.perf_counter() - started) * 1000),
+    )
+
+
+def structured[T: BaseModel](
+    schema: type[T], messages: list[BaseMessage], *, node: str, incident_id: str | None
+) -> T:
+    model = langchain_chat_model("commander").with_structured_output(schema, include_raw=True)
+    started = time.perf_counter()
+    out = model.invoke(messages)
+    _record(incident_id, node, out["raw"], started)
+    if out.get("parsing_error") or out.get("parsed") is None:
+        raise ValueError(f"{node}: model output did not match {schema.__name__}: {out.get('parsing_error')}")
+    return out["parsed"]
+
+
+def tool_loop(messages: list[BaseMessage], *, node: str, incident_id: str | None) -> list[BaseMessage]:
+    """Bounded tool-calling loop over the read-only tools. Returns the full transcript.
+
+    Every tool call gets its ToolMessage reply; once the budget is spent the model is asked, without
+    tools bound, to summarize what it found.
+    """
+    model = langchain_chat_model("commander").bind_tools(READ_TOOLS)
+    transcript = list(messages)
+    calls = 0
+    while True:
+        started = time.perf_counter()
+        ai = model.invoke(transcript)
+        _record(incident_id, node, ai, started)
+        transcript.append(ai)
+        if not ai.tool_calls:
+            return transcript
+        for tc in ai.tool_calls:
+            calls += 1
+            tool = READ_TOOLS_BY_NAME.get(tc["name"])
+            try:
+                result = tool.invoke(tc["args"]) if tool else f"unknown tool {tc['name']}"
+            except Exception as exc:  # bad arguments or a flaky control plane: tell the model, keep going
+                result = f"tool error: {type(exc).__name__}: {str(exc)[:300]}"
+            if incident_id:
+                db.event(incident_id, node, "tool_call", {"tool": tc["name"], "args": tc["args"]})
+            transcript.append(ToolMessage(content=str(result), tool_call_id=tc["id"], name=tc["name"]))
+        if calls >= MAX_TOOL_CALLS:
+            transcript.append(HumanMessage("Tool budget used. Summarize your findings now."))
+            started = time.perf_counter()
+            final = langchain_chat_model("commander").invoke(transcript)
+            _record(incident_id, node, final, started)
+            transcript.append(final)
+            return transcript
+
+
+def text_of(msg: BaseMessage) -> str:
+    content = msg.content
+    if isinstance(content, str):
+        return content
+    return "".join(b.get("text", "") for b in content if isinstance(b, dict))

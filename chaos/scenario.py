@@ -8,18 +8,9 @@ from typing import Literal
 import yaml
 from pydantic import BaseModel, ConfigDict, model_validator
 
+from common.taxonomy import ROOT_CAUSES
+
 SCENARIO_DIR = Path(__file__).parent / "scenarios"
-ROOT_CAUSES = (
-    "bad_deploy",
-    "memory_leak",
-    "db_conn_exhaustion",
-    "bad_config",
-    "stuck_workers",
-    "auth_failure",
-    "service_down",
-    "capacity",
-    "none",
-)
 
 # Allowed argument keys per inject step (None = scalar argument).
 STEP_KEYS: dict[str, set[str] | None] = {

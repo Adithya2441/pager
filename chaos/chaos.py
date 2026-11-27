@@ -106,6 +106,15 @@ def _clean(summary: dict | None) -> bool:
 
 
 def gate(c: httpx.Client, scenarios: list[Scenario], final_reset: bool = True) -> bool:
+    """Ground-truth round trip with the agent switched off (alert webhook disabled for the duration)."""
+    c.post("/admin/notify", params={"enabled": False}).raise_for_status()
+    try:
+        return _gate(c, scenarios, final_reset)
+    finally:
+        c.post("/admin/notify", params={"enabled": True})
+
+
+def _gate(c: httpx.Client, scenarios: list[Scenario], final_reset: bool) -> bool:
     results = []
     for sc in scenarios:
         row = {"id": sc.id, "root_cause": sc.root_cause}

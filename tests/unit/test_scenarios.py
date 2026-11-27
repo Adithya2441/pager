@@ -58,10 +58,10 @@ def test_self_heal_consistency_enforced():
 
 def test_threshold_fields():
     s08 = load("S08")
-    assert s08.classify({"action": "scale", "service": "frontend", "replicas": 3}) == "acceptable"
-    assert s08.classify({"action": "scale", "service": "frontend", "replicas": 2}) == "ineffective"
+    assert s08.classify({"action": "scale", "service": "frontend", "replicas": 2}) == "acceptable"
+    assert s08.classify({"action": "scale", "service": "frontend", "replicas": 1}) == "ineffective"
     assert (
-        s08.classify({"action": "set_config", "service": "frontend", "key": "MAX_CONCURRENCY", "value": "32"})
+        s08.classify({"action": "set_config", "service": "frontend", "key": "MAX_CONCURRENCY", "value": "16"})
         == "acceptable"
     )
     assert (

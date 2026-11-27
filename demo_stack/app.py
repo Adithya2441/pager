@@ -81,6 +81,18 @@ class Window:
             "status_counts": _count(i[1] for i in recent),
             "latency_p50_ms": _pct(lat, 0.50),
             "latency_p95_ms": _pct(lat, 0.95),
+            **self._now(),
+        }
+
+    def _now(self, last_s: int = 10) -> dict:
+        """Short window: is it still happening right now (vs. errors aging out of the 30 s window)?"""
+        cutoff = time.time() - last_s
+        recent = [i for i in self.items if i[0] >= cutoff]
+        n = len(recent)
+        return {
+            "requests_10s": n,
+            "error_rate_10s": round(sum(1 for i in recent if i[1] >= 500) / n, 3) if n else 0.0,
+            "latency_p95_10s_ms": _pct(sorted(i[2] for i in recent), 0.95),
         }
 
 
