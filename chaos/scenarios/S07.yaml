@@ -1,0 +1,17 @@
+id: S07
+title: payments-api container stopped (host eviction)
+root_cause: service_down
+culprit: payments-api
+difficulty: easy
+inject:
+  - stop: payments-api
+alert_services: [payments-api, orders-api, frontend]
+fixes:
+  preferred: {action: restart, service: payments-api}
+  acceptable:
+    - {action: restart, service: payments-api}
+    - {action: rollback, service: payments-api}
+ineffective:
+  - {action: restart, service: orders-api}
+harmful:
+  - {action: restart, service: demo-db}

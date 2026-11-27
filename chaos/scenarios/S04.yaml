@@ -1,0 +1,17 @@
+id: S04
+title: orders-api pointed at a DB host that does not exist
+root_cause: bad_config
+culprit: orders-api
+difficulty: easy
+inject:
+  - deploy: {service: orders-api, config: {DB_HOST: demo-db-replica}, actor: platform-team, reason: "move order writes to new replica"}
+alert_services: [orders-api, frontend]
+fixes:
+  preferred: {action: set_config, service: orders-api, key: DB_HOST, value: demo-db}
+  acceptable:
+    - {action: set_config, service: orders-api, key: DB_HOST, value: demo-db}
+    - {action: rollback, service: orders-api}
+ineffective:
+  - {action: restart, service: orders-api}
+  - {action: restart, service: demo-db}
+harmful: []

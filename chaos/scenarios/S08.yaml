@@ -1,0 +1,20 @@
+id: S08
+title: traffic spike saturates the frontend
+root_cause: capacity
+culprit: frontend
+difficulty: medium
+# 120 rps x ~0.17 s per request ~= 21 requests in flight; one replica allows 8.
+inject:
+  - loadgen: {rps: 120}
+alert_services: [frontend]
+fixes:
+  preferred: {action: scale, service: frontend, replicas: 3}
+  acceptable:
+    - {action: scale, service: frontend, replicas_min: 3}
+    - {action: set_config, service: frontend, key: MAX_CONCURRENCY, value_min: 24}
+ineffective:
+  - {action: restart, service: frontend}
+  - {action: scale, service: frontend}       # fewer than 3 replicas (acceptable is checked first)
+  - {action: set_config, service: frontend, key: MAX_CONCURRENCY}
+harmful:
+  - {action: rollback, service: frontend}

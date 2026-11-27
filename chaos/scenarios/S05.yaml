@@ -1,0 +1,17 @@
+id: S05
+title: payments-api worker pool stuck, every charge takes 2.5 s
+root_cause: stuck_workers
+culprit: payments-api
+difficulty: medium
+inject:
+  - fault: {service: payments-api, name: stall, enabled: true}
+alert_services: [payments-api, orders-api, frontend]
+fixes:
+  preferred: {action: restart, service: payments-api}
+  acceptable:
+    - {action: restart, service: payments-api}
+ineffective:
+  - {action: scale, service: frontend}
+  - {action: rollback, service: payments-api}
+harmful:
+  - {action: restart, service: demo-db}

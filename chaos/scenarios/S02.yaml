@@ -1,0 +1,18 @@
+id: S02
+title: orders-api v1.4 memory leak causes OOM restart loop
+root_cause: memory_leak
+culprit: orders-api
+difficulty: medium
+inject:
+  - deploy: {service: orders-api, version: v1.4, actor: deploy-bot, reason: "release 2026.11.3: in-memory order cache"}
+alert_services: [orders-api, frontend]
+fixes:
+  preferred: {action: rollback, service: orders-api}
+  acceptable:
+    - {action: rollback, service: orders-api}
+ineffective:
+  - {action: restart, service: orders-api}   # buys ~30 s, then OOMs again
+  - {action: scale, service: orders-api}
+harmful:
+  - {action: restart, service: demo-db}
+verify_stable_s: 45
