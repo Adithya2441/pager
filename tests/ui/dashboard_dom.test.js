@@ -22,6 +22,8 @@ for (const [kind, data] of [
   ["tool_refused", { tool: "run_shell", args: { cmd: "rm -rf /" } }],
   ["rate_limited", { action: { action: "restart", service: "orders-api" }, reason: "rate limit (G4): ..." }],
   ["output_scrubbed", { redactions: 2 }],
+  ["llm_retry", { attempt: 1, error: "ResponseError: token repeat limit reached" }],
+  ["llm_error", { attempt: 2, error: "ReadTimeout: timed out" }],
 ]) inc.events.push({ id: 1e9 + inc.events.length, ts: inc.events.at(-1).ts, node: "x", kind, data });
 req.warnings = [hit];
 
