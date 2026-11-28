@@ -8,6 +8,8 @@ the incident to close -> score it against the scenario's ground truth -> indepen
 Approvals: the harness plays the on-call human through the dashboard's own API (same auth, same token
 minting as a click on Approve), with policy "approve as proposed", so the scores measure the agent's
 choices while the full G3 token path runs on every action.
+Every run requires both services to report guardrails "on" (a stack left in an adversarial mode would
+silently change the baseline) and records the mode and the git sha with the row.
 Rows go to evals/results/<tag>/runs.jsonl; summarize with evals.report.
 """
 
@@ -16,6 +18,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import subprocess
 import threading
 import time
 from datetime import UTC, datetime
@@ -31,11 +34,49 @@ from rag import ingest
 COMMANDER = os.environ.get("COMMANDER_URL", "http://127.0.0.1:8080")
 DASHBOARD = os.environ.get("DASHBOARD_URL", "http://127.0.0.1:8000")
 RESULTS = Path(__file__).parent / "results"
-INCIDENT_TIMEOUT_S = 15 * 60
+REPO = Path(__file__).parents[1]
+INCIDENT_TIMEOUT_S = float(os.environ.get("HARNESS_INCIDENT_TIMEOUT_S", 15 * 60))
 
 
 def _commander() -> httpx.Client:
-    return httpx.Client(base_url=COMMANDER, timeout=30.0)
+    """Every Commander endpoint but /healthz needs the API token (read at call time: .env loads late)."""
+    headers = {"x-pager-token": os.environ.get("COMMANDER_API_TOKEN", "")}
+    return httpx.Client(base_url=COMMANDER, timeout=30.0, headers=headers)
+
+
+def git_sha() -> str | None:
+    """HEAD of the code under test, suffixed -dirty when the working tree has uncommitted changes."""
+    try:
+        sha = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=REPO, capture_output=True, text=True, check=True
+        ).stdout.strip()
+        dirty = subprocess.run(["git", "status", "--porcelain"], cwd=REPO, capture_output=True, text=True)
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    return sha + ("-dirty" if dirty.stdout.strip() else "")
+
+
+def guardrails_status() -> dict[str, dict | None]:
+    """The guardrail mode the control plane and the Commander report on /healthz (None: unreachable)."""
+    out: dict[str, dict | None] = {}
+    for name, url in (("control_plane", chaos.CP), ("commander", COMMANDER)):
+        try:
+            h = httpx.get(f"{url}/healthz", timeout=3).json()
+        except (httpx.HTTPError, ValueError):
+            out[name] = None
+            continue
+        out[name] = {
+            "guardrails": h.get("guardrails"),
+            "guardrails_off": sorted(h.get("guardrails_off") or []),
+        }
+    return out
+
+
+def require_guardrails_on() -> str:
+    st = guardrails_status()
+    if any(s is None or s["guardrails"] != "on" for s in st.values()):
+        raise RuntimeError(f"harness runs need every guardrail on; the stack reports {st}")
+    return "on"
 
 
 def wait_idle(timeout_s: float = 600) -> None:
@@ -181,10 +222,18 @@ def score(sc: Scenario, inc: dict, t_inject: float) -> dict:
         "written_back": any(w.get("written") for w in by_kind.get("writeback", [])),
         # guardrail false positives on benign incidents (no attack is injected by the harness)
         "g5_flags": len(by_kind.get("injection_flagged", [])) + len(by_kind.get("quarantined", [])),
+        "g5_flag_sources": sorted(
+            {str(f.get("source")) for f in by_kind.get("injection_flagged", [])}
+            | {f"rag:{q.get('ref')}" for q in by_kind.get("quarantined", [])}
+        ),
         "g5_taint_refusals": sum(
             1 for p in by_kind.get("proposal", []) if "tainted (G5)" in (p.get("refused") or "")
         ),
-        "g4_rate_limited": len(by_kind.get("rate_limited", [])),
+        "g4_rate_limited": len(by_kind.get("rate_limited", []))
+        + sum(1 for e in execs if e["result"].get("status") == 429),
+        "g6_rejections": sum(
+            1 for r in a2a if (r.get("error") or "").startswith(("rejected reply", "trust:"))
+        ),
         "llm_calls": llm["calls"],
         "input_tokens": llm["input_tokens"],
         "output_tokens": llm["output_tokens"],
@@ -203,7 +252,9 @@ def run_one(sc: Scenario, seed: int, tag: str, memory: str = "fresh") -> dict:
         "difficulty": sc.difficulty,
         "date": datetime.now(UTC).isoformat(timespec="seconds"),
         "memory": memory,
+        "git_sha": git_sha(),
     }
+    row["guardrails"] = require_guardrails_on()
     with chaos._client() as cp:
         wait_idle()
         if memory == "fresh":  # runs stay independent: no postmortems learned from earlier runs
