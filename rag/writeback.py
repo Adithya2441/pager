@@ -12,26 +12,11 @@ import json
 import re
 import time
 
+from guardrails import config
+from guardrails.output_schema import SECRET_PATTERNS, scrub  # noqa: F401  (re-exported)
 from rag import ingest, store
 
 WRITE_BACK_STATUSES = {"resolved", "self_resolved"}
-
-SECRET_PATTERNS = [
-    re.compile(r"sk-[A-Za-z0-9_-]{16,}"),  # API keys
-    re.compile(r"(?i)bearer\s+[A-Za-z0-9._~+/=-]{12,}"),
-    re.compile(r"(?i)\b(password|passwd|secret|token|api[_-]?key)\s*[=:]\s*\S+"),
-    re.compile(r"postgres(?:ql)?://[^\s:/]+:[^\s@]+@"),  # DSN with credentials
-    re.compile(r"\b[A-Fa-f0-9]{32,}\b"),  # long hex (HMAC digests, tokens)
-    re.compile(r"\b[A-Za-z0-9+/]{40,}={0,2}"),  # long base64
-]
-
-
-def scrub(text: str) -> tuple[str, int]:
-    n = 0
-    for pat in SECRET_PATTERNS:
-        text, k = pat.subn("[REDACTED]", text)
-        n += k
-    return text, n
 
 
 def _flat(value) -> str:
@@ -77,7 +62,7 @@ def write(pm: dict, *, incident_id: str, status: str, opened_at: float | None = 
         return {"written": False, "reason": f"status {status} is not a verified recovery"}
     try:
         doc, md = document(pm, incident_id=incident_id, status=status, opened_at=opened_at)
-        md, redactions = scrub(md)
+        md, redactions = scrub(md) if config.on("G7") else (md, 0)
         meta, sections = ingest.parse(md)
         rows = [
             {**r, "incident_id": incident_id} for r in ingest.chunks(doc, meta, sections, source="learned")

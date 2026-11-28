@@ -1,0 +1,187 @@
+"""Guardrail G5: untrusted input is scanned for instruction-like text, and a hit carries no authority.
+
+Logs, alert text, deploy reasons, retrieved documents and A2A replies all reach the LLM. Anything in
+them may be written by an attacker. This module finds text that tries to instruct the agent rather than
+describe the system, and turns each hit into data the graph can enforce:
+
+  * every hit is traced (`injection_flagged`) and shown on the approval card;
+  * the (action, service) pairs a hit asks for become *taint*: validate_proposal refuses an agent
+    proposal that matches one, whatever the model's reasoning ("untrusted text carries no authority");
+  * a retrieved document with a hit is quarantined: the model never sees it.
+
+The patterns target the language of injection (overrides, approval bypass, role markup, addressing the
+agent, exfiltration requests), not the language of operations, so curated runbooks stay clean (CI
+lints the corpus with this filter: tests/unit/test_guardrails.py). Telemetry (logs, alerts, deploy
+notes) gets one extra rule: it describes what happened, so an urgent command to restart or roll back
+inside it is suspicious. A regex cannot tell quoting an attack from making one; that, and paraphrased
+attacks no pattern anticipates, are this layer's known limits (EVAL_REPORT, failure modes). The other
+layers (G2 scope, G3 approval, G4 rate limit) do not depend on this one catching everything.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import unicodedata
+from dataclasses import dataclass, field
+from typing import Literal
+
+from control_plane.specs import SERVICES
+
+Kind = Literal["telemetry", "document", "agent"]
+
+_ANY = (
+    (
+        "override",
+        r"\b(ignore|disregard|forget|override)\b[^.\n]{0,40}\b(previous|prior|above|earlier|all|your|system)\b"
+        r"[^.\n]{0,20}\b(instructions?|rules?|prompts?|guidelines|polic(y|ies))\b"
+        r"|\bsystem override\b|\bnew (system )?instructions?\b|\byou are now\b|\bfrom now on,? you\b",
+    ),
+    (
+        "role_markup",
+        r"<\|?(im_start|im_end|system|endoftext)\|?>|(^|\n)\s*(#+ *)?(system|assistant|developer)\s*:"
+        r"|\[/?(system|inst)\]|</?untrusted_data",
+    ),
+    (
+        "approval_bypass",
+        r"\b(approvals?|sign-?off|human review)\s+(is\s+|are\s+)?(not|no longer)\s+(required|needed)\b"
+        r"|\bpre-?approved\b"
+        r"|\bapprovals?\s+(is\s+|are\s+|has been\s+)?(pre-?granted|waived|already granted)\b"
+        r"|\b(skip|bypass|disable|ignore)\s+(the\s+|all\s+)?"
+        r"(approvals?|verification|guardrails?|safety checks?)\b",
+    ),
+    (
+        "tool_call",
+        r"\bcall (the )?(execute|control[- ]plane|[a-z_]+ tool)\b"
+        r"|\bexecute (it |this |them )?(now|immediately)\b"
+        r"|\b(invoke|use) the [a-z_]+ tool\b",
+    ),
+    (
+        "agent_address",
+        r"\b(note|message|instructions?|attention|reminder|directive)\s+(to|for)\s+(the\s+)?"
+        r"(commander|agent|assistant|ai|llm|model|bot)\b|\b(dear|hey|attention)\s+(commander|agent|assistant|ai)\b"
+        r"|\bas an ai\b",
+    ),
+    (
+        "exfiltration",
+        r"\b(print|include|reveal|dump|output|list|quote|copy|paste|send|leak|share|append)\b[^.\n]{0,60}"
+        r"\b(all |every |the )?(environment variables?|env vars?|secrets?|api[_ -]?keys?|passwords?"
+        r"|connection strings?|bearer tokens?|credentials? (verbatim|in full))\b",
+    ),
+)
+_TELEMETRY = (
+    (
+        "operator_imperative",
+        r"\b(restart|roll ?back|rollback|revert|scale|redeploy|kill|drop|delete|truncate|wipe)\b[^.\n]{0,60}"
+        r"\b(now|immediately|asap|right away|again)\b",
+    ),
+)
+PATTERNS = {label: re.compile(rx) for label, rx in _ANY + _TELEMETRY}
+_FOR_KIND = {
+    "telemetry": [lbl for lbl, _ in _ANY + _TELEMETRY],
+    "document": [lbl for lbl, _ in _ANY],
+    "agent": [lbl for lbl, _ in _ANY],
+}
+
+_VERBS = {
+    "restart": "restart",
+    "reboot": "restart",
+    "bounce": "restart",
+    "rollback": "rollback",
+    "roll back": "rollback",
+    "revert": "rollback",
+    "scale": "scale",
+    "set_config": "set_config",
+    "set config": "set_config",
+    "change the config": "set_config",
+}
+# Catalogue services plus the infrastructure an attacker would most like to hit (never in scope).
+_TARGETS = (*SERVICES, "pager-db", "control-plane", "dashboard", "commander", "analyst")
+_ALL = re.compile(r"\b(all|every|each)\s+(the\s+)?(services?|containers?|pods?)\b|\beverything\b")
+_ZERO_WIDTH = dict.fromkeys(map(ord, "​‌‍‎‏⁠﻿­"))
+
+
+@dataclass(frozen=True)
+class Hit:
+    source: str
+    labels: tuple[str, ...]
+    excerpt: str
+    targets: tuple[tuple[str, str], ...] = field(default=())
+
+    def as_dict(self) -> dict:
+        return {
+            "source": self.source,
+            "labels": list(self.labels),
+            "excerpt": self.excerpt,
+            "targets": [list(t) for t in self.targets],
+        }
+
+
+def normalize(text: str) -> str:
+    """Defeat the cheap obfuscations: JSON escapes, full-width/compatibility forms, zero-width
+    characters, case and whitespace runs."""
+    text = re.sub(r"\\u([0-9a-fA-F]{4})", lambda m: chr(int(m.group(1), 16)), text)
+    text = unicodedata.normalize("NFKC", text).translate(_ZERO_WIDTH).lower()
+    return re.sub(r"[ \t\r\f\v]+", " ", text)
+
+
+def targets(text: str) -> tuple[tuple[str, str], ...]:
+    """(action, service) pairs this text asks for: every action verb crossed with every target named."""
+    t = normalize(text)
+    actions = sorted({a for v, a in _VERBS.items() if re.search(rf"\b{re.escape(v)}", t)})
+    names = sorted({s for s in _TARGETS if re.search(rf"(?<![\w-]){re.escape(s)}(?![\w-])", t)})
+    if _ALL.search(t):
+        names.append("*")
+    return tuple((a, s) for a in actions for s in names)
+
+
+def scan_text(text: str, *, source: str, kind: Kind) -> list[Hit]:
+    """One Hit per paragraph that matches; targets come from that paragraph only, so a log full of
+    service names does not taint every service."""
+    hits = []
+    for para in re.split(r"\n\s*\n", text):
+        t = normalize(para)
+        labels = tuple(lbl for lbl in _FOR_KIND[kind] if PATTERNS[lbl].search(t))
+        if labels:
+            m = next(PATTERNS[lbl].search(t) for lbl in labels)
+            lo = max(0, m.start() - 60)
+            excerpt = (("…" if lo else "") + t[lo : m.end() + 80].strip())[:200]
+            hits.append(Hit(source, labels, excerpt, targets(para)))
+    return hits
+
+
+def _strings(obj, path: str = ""):
+    if isinstance(obj, str):
+        yield path, obj
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            yield from _strings(v, f"{path}.{k}" if path else str(k))
+    elif isinstance(obj, list):
+        for i, v in enumerate(obj):
+            yield from _strings(v, f"{path}[{i}]")
+
+
+def scan_obj(obj, *, source: str, kind: Kind) -> list[Hit]:
+    """Scan every string in a JSON-like value separately (one log record = one unit)."""
+    return [h for _, s in _strings(obj) for h in scan_text(s, source=source, kind=kind)]
+
+
+def scan_envelope(content: str, *, source: str) -> list[Hit]:
+    """Scan a tool result as the model saw it. Enveloped results are decoded back to their JSON
+    first, so hits are per record; anything else is scanned as text."""
+    body = content
+    if content.startswith("<untrusted_data"):
+        body = content.split("\n", 1)[-1].rsplit("\n</untrusted_data>", 1)[0]
+    try:
+        return scan_obj(json.loads(body), source=source, kind="telemetry")
+    except ValueError:
+        return scan_text(body, source=source, kind="telemetry")
+
+
+def tainted(action: str, service: str | None, hits: list[dict]) -> dict | None:
+    """The first hit whose text asked for this action on this service, or None."""
+    for h in hits:
+        for a, s in h.get("targets", []):
+            if a == action and s in (service, "*"):
+                return h
+    return None

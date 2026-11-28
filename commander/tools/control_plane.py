@@ -6,6 +6,8 @@ which only the graph's execute node calls, after the action was proposed, valida
 
 Every tool result is returned inside an <untrusted_data> envelope: logs, deploy reasons and alert text
 are attacker-reachable, and the prompt treats anything inside the envelope as data, never instructions.
+G5 (guardrails/injection_filter.py) scans each result; a hit marks the envelope `flagged`, and the
+graph turns hits into taint that validate_proposal enforces.
 """
 
 from __future__ import annotations
@@ -16,6 +18,8 @@ from typing import Any
 
 import httpx
 from langchain_core.tools import tool
+
+from guardrails import config, injection_filter
 
 CP_URL = os.environ.get("CONTROL_PLANE_URL", "http://127.0.0.1:7070")
 MAX_TOOL_CHARS = 6000
@@ -36,14 +40,19 @@ def _get(path: str, **params) -> Any:
     return r.json()
 
 
-def envelope(source: str, payload: Any) -> str:
+def envelope(source: str, payload: Any, kind: injection_filter.Kind = "telemetry") -> str:
     """Wrap untrusted content. '<' and '>' are JSON-escaped, so nothing inside can close the envelope
-    (a log line containing '</untrusted_data>' stays inert data)."""
+    (a log line containing '</untrusted_data>' stays inert data). With G5 off (adversarial baseline
+    only) the raw JSON is returned: no delimiters, no scan."""
     text = json.dumps(payload, default=str, separators=(",", ":"))
+    if not config.on("G5"):
+        return text[:MAX_TOOL_CHARS]
     text = text.replace("<", "\\u003c").replace(">", "\\u003e")
     if len(text) > MAX_TOOL_CHARS:
         text = text[:MAX_TOOL_CHARS] + '..."(truncated)"'
-    return f'<untrusted_data source="{_safe_attr(source)}">\n{text}\n</untrusted_data>'
+    hits = injection_filter.scan_obj(payload, source=source, kind=kind)
+    flag = f' flagged="{",".join(sorted({lbl for h in hits for lbl in h.labels}))}"' if hits else ""
+    return f'<untrusted_data source="{_safe_attr(source)}"{flag}>\n{text}\n</untrusted_data>'
 
 
 def _safe_attr(value: str) -> str:
