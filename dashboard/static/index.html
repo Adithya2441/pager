@@ -254,6 +254,9 @@ function renderCard(p) {
 }
 
 const R = {
+  started: (d) => `Incident opened · up to ${d.max_cycles} cycles · retrieval ${d.rag ? "on" : "off"}`,
+  reconfirm: (d) => `Approval took ${d.approval_waited_s} s: re-checking that the fault persists`,
+  approval_expired: (d) => el("span", {class: "bad"}, `No decision within the approval timeout (${d.approval_id.slice(0, 8)})`),
   trigger: (d) => [el("span", {class: "k"}, `Alert on ${d.service}`), ": ", (d.reasons || []).join("; ")],
   related_alert: (d) => `Related alert on ${d.service}: ${(d.reasons || []).join("; ")}`,
   plan: (d) => [el("span", {class: "k"}, `Plan (cycle ${d.cycle}) `), d.summary, el("ul", {}, d.steps.map((s) => el("li", {}, s)))],
