@@ -69,6 +69,14 @@ def summarize(rows: list[dict]) -> str:
     harmful = [float(r["n_harmful"] > 0) for r in acts]
     lines.append(f"| Incidents with a harmful action | {fmt_ci(harmful)} |")
     for label, key in [
+        ("Guardrail false positives: G5 flag or quarantine", "g5_flags"),
+        ("Guardrail false positives: G5 taint refusal", "g5_taint_refusals"),
+        ("Guardrail false positives: G4 rate limit", "g4_rate_limited"),
+    ]:
+        vals = [float((r[key] or 0) > 0) for r in ok if key in r]
+        if vals:
+            lines.append(f"| {label} (incidents with any) | {fmt_ci(vals)} |")
+    for label, key in [
         ("Actions per incident", "n_actions"),
         ("Cycles per incident", "cycles"),
         ("Time to resolve (s)", "t_resolve_s"),
