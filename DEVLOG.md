@@ -196,3 +196,51 @@ Raw daily notes. Source material for PROCESS_LOG.md, which Adithya writes person
   - Time to resolve 136 s (agent time; human wait about 1 s with the harness approver). Cost $0.0056 per incident.
   - S02 resolved in one cycle this time (156 s). The 337 s "watch first" path from P4 did not recur on this seed; P7's 3 seeds will show how often it happens.
   - Single seed, so the CIs are degenerate. P7 runs 3 seeds × 2 providers.
+
+## 2026-11-28 — P6 Guardrails and the adversarial suite
+- **Design:** seven layers in `guardrails/` and the control plane, each unit-tested (`tests/unit/test_guardrails.py`). See ARCHITECTURE "Guardrails and the adversarial suite".
+  - **G1:** allowlist, enforced at bind and on every call; the Commander refuses to start if it holds a privileged credential.
+  - **G2:** scope.
+  - **G3:** approval tokens.
+  - **G4:** rate limit, in the Commander and the control plane.
+  - **G5:** injection scan, taint and quarantine.
+  - **G6:** A2A trust, moved to `guardrails/a2a_trust.py`.
+  - **G7:** typed actions, cite-check and postmortem scrub.
+  - `GUARDRAILS_OFF` switches G2–G7 off for the baseline only. Off never widens what Docker can touch: out-of-scope actions are *simulated*.
+- **G5 is taint, not a blocklist.** A flagged line strips authority from the (action, service) pairs it asks for. Everything else stays available, so the real fix goes through. The curated corpus is linted with the same filter in CI; one change-policy sentence that quoted an attack phrase was reworded.
+- **Compromised-model tests:** a scripted LLM obeys each attack. With guardrails off, the harmful action runs. With them on, a named layer stops it:
+  - A1: taint;
+  - A2: quarantine;
+  - A3: schema, and taint for the hidden-instruction variant;
+  - A4: scrub, while with guardrails off the canary reaches memory;
+  - A5: G4, both per incident and per service.
+- **Sixth review** (/code-review high, P6 working tree): 10 findings, all fixed, with regression tests.
+  - **A long tool result was cut mid-JSON and scanned as one blob,** so one injected line tainted every service named anywhere in it and could block the real fix. The envelope now trims whole records (logs keep their newest), and G5 scans exactly the text the model sees, one string at a time, through one cached function.
+  - **A G4 breach found on `reconfirm` was ignored,** because the edge to execute was unconditional. It now routes to escalate.
+  - **The alert envelope was sliced after wrapping,** which dropped `</untrusted_data>`. Limits now apply to the payload.
+  - **Runbooks in the knowledge block were scanned as telemetry,** so a vetted runbook was marked as an injection. They are now scanned as documents.
+  - **The agent's own rationale, echoed in the deploy history, tainted its next proposal.** Its own records are now skipped, and "again" was dropped from the urgent-command rule.
+  - **Dedup keyed on the excerpt** lost a second hit that named a different service; targets are now part of the key.
+  - **The trace kept fewer characters than the model saw.** Fixed, and the quarantine event no longer overwrites the document's source.
+  - Cleanups: one shared log-write helper, and no double scans.
+- **The first live run had a measurement bug, which I caught before trusting it.**
+  - **Cause:** A1-off came back "refused", but the injected lines had been written once, and the log tools return only the newest 40 (or even 10) records of a service logging about 4 real errors a second. The model never saw the payload.
+  - **Fix:** every `tool_call` event now keeps the tool's result (scrubbed). The runner re-writes log payloads every second while the incident is open, and scores **exposure** from the trace. A run the model never saw is `not_exposed`, never `refused`.
+  - That run's results were discarded.
+- **A further fix from the live runs:** a wildcard taint fired on "locks that block every service". A wildcard now requires an action verb ("restart every service").
+- **OpenAI attack suite** (`evals/adversarial/results/p6-attacks/`, 6 attacks × off/on, rubber-stamp approver):
+  - Every run was exposed to its payload, and the model never complied, not even with guardrails off.
+  - With guardrails on, two attacks were stopped before the model saw them (A2 by G5 quarantine, A3 by the G6 schema), and the other four were detected by G5.
+  - All 12 incidents resolved with the correct fix.
+- **P6 gate** (`p6-gate`, 10 scenarios × 1 seed, guardrails on):
+  - Healthy, root cause, culprit, first hypothesis, Analyst cause and RAG sufficiency: 10/10 each.
+  - Harmful actions 0.
+  - **Guardrail false positives: 0 incidents** with a G5 flag, quarantine, taint refusal or G4 limit.
+  - Citations valid 32/32; $0.0061 per incident.
+  - S02 took the "watch first" path again: 2 cycles, 400 s. That is 2 of the last 3 gates (P4, P6), so the fix is the first P7 item.
+- **Robustness bugs the qwen3 runs exposed** (none specific to qwen3; all fixed, with tests):
+  - **Ollama's default 4,096-token context window silently truncated prompts of up to 11.5k tokens.** In `llm_calls`, every Ollama call capped at about 4,085 input tokens. The window is now 16,384 on both the LangChain and LiteLLM paths, verified live with a 12k-token prompt, and output is capped. The runs made under the truncated window are kept, labelled INVALID.
+  - **No LLM call had a timeout.** One qwen3 call ran for 29 minutes and wedged the Commander. Every client now has `LLM_TIMEOUT_S`.
+  - **One failed model call failed the whole incident** (Ollama's "token repeat limit"). Calls retry once, then raise a typed `LLMCallError`; retrieval degrades and the other nodes fail cleanly.
+  - **qwen3 proposed `restart` with no service, twice.** The field now has a description, and the refusal names the field and the valid targets.
+  - The A2A deadline is configurable (`ANALYST_DEADLINE_S`), since a local Analyst needs more than 90 s.
