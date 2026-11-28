@@ -205,3 +205,49 @@ Invalid citations are dropped before the state is written, and each drop is logg
 - Escalated incidents are never written back, so an unverified diagnosis never becomes "knowledge".
 
 The eval harness forgets learned postmortems before each run by default (`--memory fresh`), so runs stay independent. `--memory accumulate` is the long-term-memory experiment.
+
+## Human-in-the-loop approvals and durability *(P5)*
+
+```
+Commander (no key)                 Dashboard (holds APPROVAL_HMAC_KEY)            Control plane (verifies)
+ recheck ─▶ request_approval ─▶ approve: interrupt() ── checkpoint in Postgres
+                                   ▲        │ GET /incidents/{id}/approval ◀── card (action, hypothesis,
+                                   │        │                                   evidence, citations, ledger)
+                                   │        │          on-call clicks Approve / Modify / Deny (Basic auth)
+                                   │        │          mint(incident, approval_id, exact action, by, exp, nonce)
+                                   └── POST /incidents/{id}/resume {decision, token, action} ◀──┘
+ execute ── POST /actions + X-Approval-Token ───────────────────────────────────────▶ verify signature,
+                                                                                     expiry, action match,
+                                                                                     nonce single-use → act
+```
+
+**Three decisions.**
+- **Approve:** the dashboard mints a token for the card's action.
+- **Modify:** the human edits the action, and the dashboard mints a token for the edited action only. The Commander re-runs the edit through the same checks as its own proposals (`validate_proposal`: scope plus ledger). A refused edit re-opens the request with the reason.
+- **Deny:** needs a reason. The denied action goes on the hypothesis ledger, and the next cycle plans around the human's reason; the ledger also forbids repeating the action.
+- Doing nothing (`action: none`) needs no approval.
+
+**Guardrail G3, approval tokens** (`control_plane/approvals.py`). The token is `b64url(claims) . HMAC-SHA256`. Its claims bind:
+- the incident and approval request;
+- the canonical action (including `to_rev`, so a rollback target can't be swapped);
+- the approver;
+- a 5-minute expiry;
+- a nonce.
+
+The control plane checks the signature before parsing anything. It records every nonce, so a replay of the same token returns the recorded result instead of acting twice; this also makes a Commander resumed mid-`execute` safe. With no key, or a key that looks like template text, it refuses every agent action (fail closed). The key exists only in the dashboard and control plane containers. The Commander image doesn't contain `approvals.py`, and its environment has no key, so a prompt injection or a compromised agent can't authorize anything. The chaos tooling's admin token is accepted as an audited break-glass path; agents never get it.
+
+**Durability.** The interrupt lives in the LangGraph Postgres checkpoint. On startup the Commander's `recover()` handles each open incident:
+- waiting for approval: keeps waiting, and the same approval id is still pending;
+- interrupted mid-step: resumes from the last checkpoint (`graph.invoke(None)`);
+- no checkpoint: marked failed.
+
+`request_approval` and `approve` are separate nodes because LangGraph re-runs an interrupted node from the top on resume. The request is opened, and traced, exactly once.
+
+**Dashboard** (`dashboard/`, port 8000):
+- **Login:** HTTP Basic for one operator account; the user name is recorded as the approver.
+- **CSRF:** decisions need the `X-Pager-CSRF` header and a same-origin `Origin`.
+- **Live timeline:** server-sent events stream the trace.
+- **Rendering:** every trace value is written with `textContent`, never as HTML, because logs and model output are untrusted. A unit test asserts that the page contains no `innerHTML`.
+- **Audit table:** shows the control plane's approvals log.
+
+**Evals.** The harness plays the on-call human through the dashboard's own API with the policy "approve as proposed", so every eval action runs the full token path. `human_wait_s` and `t_resolve_agent_s` separate the human's time from the agent's.

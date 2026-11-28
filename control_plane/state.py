@@ -42,6 +42,16 @@ create table if not exists meta (
   key text primary key,
   value text not null
 );
+create table if not exists approvals (   -- every approval token ever honoured (single-use nonces)
+  nonce text primary key,
+  ts real not null,
+  incident_id text not null,
+  approval_id text not null,
+  approved_by text not null,
+  action text not null,
+  status integer,                         -- HTTP status of the execution; null while in flight
+  result text
+);
 create table if not exists alerts (
   id integer primary key autoincrement,
   service text not null,
@@ -205,6 +215,43 @@ class Store:
         ).fetchall()
         keys = ("ts", "actor", "action", "service", "params", "outcome", "detail")
         return [{**dict(zip(keys, r, strict=True)), "params": json.loads(r[4])} for r in rows]
+
+    # --- approvals ---------------------------------------------------------------------------
+
+    def approval_use(self, nonce: str) -> dict | None:
+        """The earlier use of this token's nonce, if any (for replay)."""
+        row = self._db.execute("select status, result from approvals where nonce = ?", (nonce,)).fetchone()
+        return None if row is None else {"status": row[0], "result": json.loads(row[1]) if row[1] else None}
+
+    def claim_approval(self, claims: dict) -> None:
+        """Record the token's nonce before executing (callers hold the mutation lock)."""
+        with self._lock:
+            self._db.execute(
+                "insert into approvals(nonce, ts, incident_id, approval_id, approved_by, action) "
+                "values (?,?,?,?,?,?)",
+                (
+                    claims["n"],
+                    time.time(),
+                    claims["iid"],
+                    claims["aid"],
+                    claims["by"],
+                    json.dumps(claims["act"], sort_keys=True),
+                ),
+            )
+
+    def finish_approval(self, nonce: str, status: int, result: dict) -> None:
+        self._db.execute(
+            "update approvals set status = ?, result = ? where nonce = ?", (status, json.dumps(result), nonce)
+        )
+
+    def approvals(self, limit: int = 50) -> list[dict]:
+        rows = self._db.execute(
+            "select ts, incident_id, approval_id, approved_by, action, status from approvals "
+            "order by ts desc limit ?",
+            (limit,),
+        ).fetchall()
+        keys = ("ts", "incident_id", "approval_id", "approved_by", "action", "status")
+        return [{**dict(zip(keys, r, strict=True)), "action": json.loads(r[4])} for r in rows]
 
     # --- alerts ------------------------------------------------------------------------------
 

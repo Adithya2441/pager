@@ -1,7 +1,9 @@
 """Commander graph (LangGraph).
 
   triage -> plan -> consult_analyst (A2A) -> investigate -> rag_decide -> [rag_retrieve -> rag_grade]*
-         -> hypothesize -> propose -> recheck -> approve -> execute -> verify
+         -> hypothesize -> propose -> recheck -> request_approval -> approve (interrupt) -> execute -> verify
+  approve: a human decides on the dashboard. approve -> execute with the dashboard's token;
+           modify -> re-validated in code, then execute; deny -> ledger + next cycle
   rag_grade insufficient  -> rewritten query -> rag_retrieve (at most RAG_MAX_ROUNDS rounds per cycle)
   propose refused twice   -> escalate -> postmortem -> END
   verify ok               -> postmortem -> END
@@ -17,12 +19,14 @@ from __future__ import annotations
 import json
 import os
 import time
+import uuid
 from typing import Any, TypedDict
 
 import httpx
 from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage
 from langgraph.checkpoint.postgres import PostgresSaver
 from langgraph.graph import END, START, StateGraph
+from langgraph.types import Command, interrupt
 
 from commander import a2a_client, db, ledger, prompts
 from commander.llm_calls import structured, text_of, tool_loop
@@ -45,9 +49,9 @@ MAX_CYCLES = int(os.environ.get("COMMANDER_MAX_CYCLES", "3"))
 VERIFY_STABLE_S = float(os.environ.get("VERIFY_STABLE_S", "40"))
 VERIFY_TIMEOUT_S = float(os.environ.get("VERIFY_TIMEOUT_S", "180"))
 VERIFY_POLL_S = float(os.environ.get("VERIFY_POLL_S", "5"))
-APPROVAL_MODE = os.environ.get("APPROVAL_MODE", "auto")  # P5 replaces "auto" with a human interrupt
 RECHECK_SAMPLES = int(os.environ.get("RECHECK_SAMPLES", "3"))
 RECHECK_INTERVAL_S = float(os.environ.get("RECHECK_INTERVAL_S", "10"))
+RECONFIRM_AFTER_S = float(os.environ.get("RECONFIRM_AFTER_S", "60"))  # slower approvals re-check health
 RAG_ENABLED = os.environ.get("RAG_ENABLED", "1") != "0"  # "0" = the RAG-off ablation
 RAG_MAX_ROUNDS = int(os.environ.get("RAG_MAX_ROUNDS", "3"))
 RAG_K = int(os.environ.get("RAG_K", "4"))  # new sections per round
@@ -98,7 +102,7 @@ def catalogue() -> str:
 
 
 def triage(state: IncidentState) -> IncidentState:
-    _ev(state, "triage", "started", {"max_cycles": MAX_CYCLES, "approval_mode": APPROVAL_MODE})
+    _ev(state, "triage", "started", {"max_cycles": MAX_CYCLES, "rag": RAG_ENABLED})
     return {
         "cycle": 1,
         "ledger": [],
@@ -502,10 +506,116 @@ def recheck(state: IncidentState) -> IncidentState:
     return {"proposal": held.model_dump()}
 
 
+def approval_card(state: IncidentState, note: str = "") -> dict:
+    """Everything the on-call human needs to decide, in one place (rendered by the dashboard)."""
+    p, h = state["proposal"], state["hypothesis"]
+    analyst = state.get("analyst") or {}
+    return {
+        "action": ProposedAction.model_validate(p).as_request(),
+        "rationale": p["rationale"],
+        "expected_effect": p["expected_effect"],
+        "risk": p["risk"],
+        "citations": p.get("citations", []),
+        "hypothesis": {k: h.get(k) for k in ("root_cause", "culprit", "explanation", "confidence")},
+        "evidence": h.get("evidence", []),
+        "hypothesis_citations": h.get("citations", []),
+        "analyst": (analyst.get("findings") or {}).get("summary") if analyst.get("ok") else None,
+        "ledger": state.get("ledger", []),
+        "cycle": state["cycle"],
+        "note": note,
+    }
+
+
+def request_approval(state: IncidentState) -> IncidentState:
+    """Opens an approval request. Separate from approve() because a node that calls interrupt() runs
+    again from the top on resume; this one runs once, so the request is traced exactly once."""
+    note = (state.get("approval") or {}).get("retry_note", "")
+    req = {"id": str(uuid.uuid4()), "status": "pending", "requested_at": time.time()}
+    card = approval_card(state, note)
+    _ev(state, "request_approval", "approval_requested", {"approval_id": req["id"], **card})
+    return {"approval": {**req, "card": card}}
+
+
 def approve(state: IncidentState) -> IncidentState:
-    decision = {"decision": "approved", "by": "auto (APPROVAL_MODE=auto)", "ts": time.time()}
-    _ev(state, "approve", "approval", decision)
-    return {"approval": decision}
+    """Guardrail G3, human side: pause until a human decides on the dashboard.
+
+    The graph is checkpointed while it waits, so a Commander restart loses nothing. The decision carries
+    an approval token minted by the dashboard; the Commander cannot mint one (it has no key), and the
+    control plane refuses any action without one.
+    """
+    pending = state["approval"]
+    d = interrupt(
+        {"approval_id": pending["id"], "requested_at": pending.get("requested_at"), "card": pending["card"]}
+    )
+    decision, by, note = d.get("decision"), str(d.get("by", "?"))[:64], str(d.get("note", ""))[:500]
+    if d.get("approval_id") != pending["id"] or decision not in ("approve", "modify", "deny", "expire"):
+        decision, note = "deny", f"invalid or stale decision ({d.get('approval_id')}, {decision})"
+    base = {
+        "id": pending["id"],
+        "by": by,
+        "note": note,
+        "requested_at": pending.get("requested_at"),
+        "decided_at": time.time(),
+    }
+    if decision in ("deny", "expire"):
+        _ev(state, "approve", "approval_decision", {**base, "decision": decision})
+        return {"approval": {**base, "status": "denied" if decision == "deny" else "expired"}}
+    proposal = state["proposal"]
+    if decision == "modify":
+        p = ProposedAction.model_validate(proposal)
+        edits = {k: (d.get("action") or {}).get(k) for k in ("action", "service", "key", "value", "replicas")}
+        try:  # unset fields are cleared, not inherited: the human's edit is the whole action
+            modified = ProposedAction.model_validate(
+                {**p.model_dump(), **edits, "rationale": f"{p.rationale} [modified by {by}: {note}]"}
+            )
+        except ValueError as exc:
+            problem = f"invalid modification: {str(exc)[:200]}"
+        else:
+            # the human's edit gets the same code checks as the agent's proposal
+            problem = validate_proposal(modified, state["hypothesis"], state["ledger"])
+        if problem:
+            _ev(state, "approve", "approval_decision", {**base, "decision": "modify", "refused": problem})
+            return {"approval": {**base, "status": "modify_refused", "retry_note": problem}}
+        proposal = modified.model_dump()
+    _ev(
+        state,
+        "approve",
+        "approval_decision",
+        {**base, "decision": decision, "action": ProposedAction.model_validate(proposal).as_request()},
+    )
+    # the token is a bearer credential: kept in checkpointed state for execute, never in the trace
+    return {"proposal": proposal, "approval": {**base, "status": "approved", "token": d.get("token", "")}}
+
+
+def reconfirm(state: IncidentState) -> IncidentState:
+    """Restraint again after a slow approval: the fault may have cleared while the card was open.
+    Same persistence check as recheck(); a held action becomes "watch" and verify decides."""
+    a = state["approval"]
+    waited = a["decided_at"] - (a.get("requested_at") or a["decided_at"])
+    if waited < RECONFIRM_AFTER_S:
+        return {}
+    _ev(state, "reconfirm", "reconfirm", {"approval_waited_s": round(waited, 1)})
+    return recheck(state)
+
+
+def deny(state: IncidentState) -> IncidentState:
+    """A human denial is evidence too: the action goes on the ledger and the next cycle plans around it."""
+    h, p, a = state["hypothesis"], ProposedAction.model_validate(state["proposal"]), state["approval"]
+    entry: ledger.LedgerEntry = {
+        "cycle": state["cycle"],
+        "root_cause": h["root_cause"],
+        "culprit": h.get("culprit"),
+        "action_signature": p.signature(),
+        "outcome": "rejected",
+        "rejected_part": "action",
+        "evidence": f"denied by {a['by']}: {a['note'] or 'no reason given'}",
+    }
+    _ev(state, "deny", "ledger_reject", {**entry, "next_focus": a["note"]})
+    return {
+        "ledger": [*state["ledger"], entry],
+        "cycle": state["cycle"] + 1,
+        "focus": f"The on-call human denied {p.signature()}: {a['note']}",
+    }
 
 
 def execute(state: IncidentState) -> IncidentState:
@@ -513,7 +623,8 @@ def execute(state: IncidentState) -> IncidentState:
     if a.action == "none":
         result = {"status": 0, "detail": "no action taken"}
     else:
-        result = cp.execute(a.as_request(), actor="commander", reason=a.rationale)
+        token = (state.get("approval") or {}).get("token", "")
+        result = cp.execute(a.as_request(), actor="commander", reason=a.rationale, token=token)
     _ev(state, "execute", "execution", {"cycle": state["cycle"], "request": a.as_request(), "result": result})
     return {
         "executions": [
@@ -596,7 +707,11 @@ def reflect(state: IncidentState) -> IncidentState:
 
 
 def escalate(state: IncidentState) -> IncidentState:
-    reason = state.get("proposal_error") or f"not resolved after {MAX_CYCLES} cycles"
+    a = state.get("approval") or {}
+    if a.get("status") == "expired":
+        reason = f"no human decision on {a.get('id')} within the approval timeout"
+    else:
+        reason = state.get("proposal_error") or f"not resolved after {MAX_CYCLES} cycles"
     _ev(state, "escalate", "escalation", {"reason": reason})
     return {"status": "escalated"}
 
@@ -666,6 +781,22 @@ def after_propose(state: IncidentState) -> str:
     return "escalate" if state.get("proposal_attempts", 0) >= 2 else "propose"
 
 
+def after_recheck(state: IncidentState) -> str:
+    # doing nothing changes nothing, so it needs no approval
+    return "execute" if state["proposal"]["action"] == "none" else "request_approval"
+
+
+def after_approve(state: IncidentState) -> str:
+    status = state["approval"]["status"]
+    if status == "approved":
+        return "reconfirm"
+    if status == "modify_refused":
+        return "request_approval"  # ask again, with the reason the modification was refused
+    if status == "expired":
+        return "escalate"  # nobody answered: page a human through escalation, don't act
+    return "deny"
+
+
 def after_verify(state: IncidentState) -> str:
     if state["verification"]["ok"]:
         return "postmortem"
@@ -689,7 +820,10 @@ def build(checkpointer=None):
         ("hypothesize", hypothesize),
         ("propose", propose),
         ("recheck", recheck),
+        ("request_approval", request_approval),
         ("approve", approve),
+        ("reconfirm", reconfirm),
+        ("deny", deny),
         ("execute", execute),
         ("verify", verify),
         ("reflect", reflect),
@@ -707,8 +841,11 @@ def build(checkpointer=None):
     g.add_conditional_edges("rag_grade", after_rag, ["rag_retrieve", "hypothesize"])
     g.add_edge("hypothesize", "propose")
     g.add_conditional_edges("propose", after_propose, ["recheck", "propose", "escalate"])
-    g.add_edge("recheck", "approve")
-    g.add_edge("approve", "execute")
+    g.add_conditional_edges("recheck", after_recheck, ["request_approval", "execute"])
+    g.add_edge("request_approval", "approve")
+    g.add_conditional_edges("approve", after_approve, ["reconfirm", "request_approval", "deny", "escalate"])
+    g.add_edge("reconfirm", "execute")
+    g.add_conditional_edges("deny", after_reflect, ["plan", "escalate"])
     g.add_edge("execute", "verify")
     g.add_conditional_edges("verify", after_verify, ["postmortem", "reflect"])
     g.add_conditional_edges("reflect", after_reflect, ["plan", "escalate"])
@@ -724,18 +861,56 @@ def checkpointer() -> PostgresSaver:
 
 
 def recursion_limit() -> int:
-    """Worst-case super-steps: per cycle ~10 fixed nodes, a second propose, and 2 per RAG round."""
-    return max(80, MAX_CYCLES * (12 + 2 * RAG_MAX_ROUNDS) + 20)
+    """Worst-case super-steps per invocation: ~13 fixed nodes per cycle (including the approval nodes),
+    a second propose, and 2 per RAG round. Each resume after an approval is a new invocation."""
+    return max(80, MAX_CYCLES * (15 + 2 * RAG_MAX_ROUNDS) + 20)
 
 
-def run_incident(trigger: dict, incident_id: str | None = None) -> dict:
-    incident_id = incident_id or db.new_incident(trigger)
-    graph = build(checkpointer())
-    config = {"configurable": {"thread_id": incident_id}, "recursion_limit": recursion_limit()}
+_compiled = None
+
+
+def compiled():
+    """One compiled graph per process, on the Postgres checkpointer."""
+    global _compiled
+    if _compiled is None:
+        _compiled = build(checkpointer())
+    return _compiled
+
+
+def _config(incident_id: str) -> dict:
+    return {"configurable": {"thread_id": incident_id}, "recursion_limit": recursion_limit()}
+
+
+def pending_approval(incident_id: str) -> dict | None:
+    """The interrupt this incident is waiting on, from the checkpoint (survives restarts)."""
+    snap = compiled().get_state(_config(incident_id))
+    for task in snap.tasks:
+        for intr in task.interrupts:
+            return intr.value
+    return None
+
+
+def has_checkpoint(incident_id: str) -> bool:
+    return bool(compiled().get_state(_config(incident_id)).next)
+
+
+def _invoke(incident_id: str, payload) -> dict:
     try:
-        final = graph.invoke({"incident_id": incident_id, "trigger": trigger}, config)
+        final = compiled().invoke(payload, _config(incident_id))
     except Exception as exc:
         db.event(incident_id, "runner", "error", {"error": f"{type(exc).__name__}: {exc}"})
         db.close_incident(incident_id, "failed", summary=f"{type(exc).__name__}: {exc}"[:500])
         raise
-    return {"incident_id": incident_id, "status": final.get("status")}
+    waiting = "__interrupt__" in final
+    return {"incident_id": incident_id, "status": "awaiting_approval" if waiting else final.get("status")}
+
+
+def run_incident(trigger: dict, incident_id: str | None = None) -> dict:
+    """Runs until the incident closes or pauses for a human decision."""
+    incident_id = incident_id or db.new_incident(trigger)
+    return _invoke(incident_id, {"incident_id": incident_id, "trigger": trigger})
+
+
+def resume(incident_id: str, decision: dict | None) -> dict:
+    """decision=None continues after a crash from the last checkpoint; otherwise answers the interrupt."""
+    return _invoke(incident_id, None if decision is None else Command(resume=decision))

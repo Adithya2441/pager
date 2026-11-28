@@ -59,6 +59,7 @@ services:
     image: pager-control-plane:dev
     environment:
       CHAOS_TOKEN: ${CHAOS_TOKEN:?set CHAOS_TOKEN in .env}
+      APPROVAL_HMAC_KEY: ${APPROVAL_HMAC_KEY:?set APPROVAL_HMAC_KEY in .env}  # verifies approvals (G3)
       DEMO_SECRET_SEED: ${DEMO_SECRET_SEED:?set DEMO_SECRET_SEED in .env}
       BASE_RPS: ${BASE_RPS:-4}
       ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL:-http://commander:8080/alerts}
@@ -96,7 +97,8 @@ services:
       context: .
       dockerfile: commander/Dockerfile
     image: pager-commander:dev
-    # Only what the Commander needs. No CHAOS_TOKEN, no Docker socket, no approval key.
+    # Only what the Commander needs. No CHAOS_TOKEN, no Docker socket, no approval key: it carries the
+    # dashboard's approval tokens but can never mint one.
     environment:
       LLM_PROVIDER: ${LLM_PROVIDER:-openai}
       OPENAI_MODEL: ${OPENAI_MODEL:-gpt-6-luna}
@@ -109,7 +111,6 @@ services:
       NVIDIA_API_KEY: ${NVIDIA_API_KEY:-}
       CONTROL_PLANE_URL: http://control-plane:7070
       PAGER_DB_DSN: postgresql://pager:pager@pager-db:5432/pager
-      APPROVAL_MODE: auto
       ANALYST_URL: http://analyst:8090
       EMBED_PROVIDER: ${EMBED_PROVIDER:-ollama}
       RAG_ENABLED: ${RAG_ENABLED:-1}
@@ -123,6 +124,23 @@ services:
         condition: service_started
       analyst:
         condition: service_started
+
+  dashboard:
+    # The only approval surface. Holds the approval key (mints tokens), executes nothing itself.
+    build:
+      context: .
+      dockerfile: dashboard/Dockerfile
+    image: pager-dashboard:dev
+    environment:
+      APPROVAL_HMAC_KEY: ${APPROVAL_HMAC_KEY:?set APPROVAL_HMAC_KEY in .env}
+      OPERATOR_USER: ${OPERATOR_USER:-oncall}
+      OPERATOR_PASSWORD: ${OPERATOR_PASSWORD:?set OPERATOR_PASSWORD in .env}
+      COMMANDER_URL: http://commander:8080
+      CONTROL_PLANE_URL: http://control-plane:7070
+    ports:
+      - "127.0.0.1:8000:8000"
+    networks: [core]
+    depends_on: [commander]
 
   analyst:
     build:

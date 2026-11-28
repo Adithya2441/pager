@@ -241,7 +241,7 @@ class HealthyAfterOne:
     def __init__(self):
         self.executed = []
 
-    def execute(self, action, actor, reason):
+    def execute(self, action, actor, reason, token=""):
         self.executed.append(action)
         return {"status": 200}
 
@@ -250,7 +250,7 @@ class HealthyAfterOne:
         return {"degraded_now": True, "services": {"orders-api": {"breaches": breaches}}}
 
 
-def test_two_round_retrieval_end_to_end(monkeypatch):
+def test_two_round_retrieval_end_to_end(monkeypatch, drive):
     """S04 shape: the symptom query finds generic sections, the rewrite finds the config runbook, the
     hypothesis and proposal cite it, and the verified postmortem is written back with its references."""
     events, written = [], []
@@ -329,7 +329,7 @@ def test_two_round_retrieval_end_to_end(monkeypatch):
         return out
 
     monkeypatch.setattr(graph, "structured", fake_structured)
-    final = graph.build().invoke({"incident_id": "00000000-test", "trigger": {"service": "orders-api"}})
+    final, _ = drive({"incident_id": "00000000-test", "trigger": {"service": "orders-api"}})
 
     assert final["status"] == "resolved" and not answers
     assert [q for q, _ in queries] == ["orders-api db write failed", "DB_HOST hostname does not resolve"]
