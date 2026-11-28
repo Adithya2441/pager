@@ -52,7 +52,7 @@ def test_guardrails_off_parsing(monkeypatch, raw, expected):
     monkeypatch.setenv("GUARDRAILS_OFF", raw)
     assert config.disabled() == expected
     assert config.status()["guardrails"] == (
-        "on" if not expected else "OFF" if len(expected) == 6 else "PARTIAL"
+        "on" if not expected else "OFF" if len(expected) == len(config.LAYERS) else "PARTIAL"
     )
 
 
