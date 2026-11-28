@@ -7,22 +7,33 @@ GET  /incidents/{id}              one incident with its event trace and LLM usag
 GET  /incidents/{id}/approval     the decision this incident is waiting for (from the checkpoint), or null
 POST /incidents/{id}/resume       answer it (called by the dashboard, which mints the approval token)
 
+Every endpoint except GET /healthz needs the x-pager-token header (COMMANDER_API_TOKEN): pager-core is a
+shared network, and a forged /resume deny note would reach the model as trusted operator text. POST /alerts
+also takes x-alert-token (ALERT_WEBHOOK_TOKEN), which is all the control plane monitor holds. Without a
+configured COMMANDER_API_TOKEN every protected endpoint answers 503: closed, never open.
+
 One incident at a time: while one is open, including while it waits for a human, new alerts attach to
 it. State lives in the Postgres checkpointer, so on startup open incidents are resumed, not lost: one
 waiting for approval keeps waiting, one interrupted mid-step continues from its last checkpoint.
 A request nobody answers within APPROVAL_TIMEOUT_S expires: the incident escalates (no action is taken)
 and the Commander is free for the next alert.
+
+The watchdog also repairs what a failure at the wrong moment leaves behind: an incident still open with
+no run behind it (resumed from its checkpoint, or closed failed), and alerts refused while busy
+(re-delivered once idle, if the control plane still reports them active).
 """
 
 from __future__ import annotations
 
+import hmac
 import logging
 import os
 import threading
 import time
+from collections import deque
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
 
 from commander import db, graph
@@ -36,6 +47,8 @@ _running = threading.Lock()  # held while a graph invocation runs (start, resume
 _opening = threading.Lock()  # makes "is an incident open? if not, open one" atomic
 APPROVAL_TIMEOUT_S = float(os.environ.get("APPROVAL_TIMEOUT_S", "900"))
 WATCHDOG_S = 15.0
+MIN_TOKEN_CHARS = 16
+_deferred: deque[dict] = deque(maxlen=20)  # alerts refused as busy, oldest first; re-delivered when idle
 
 
 def _run(fn, incident_id: str, *args) -> None:
@@ -48,14 +61,22 @@ def _run(fn, incident_id: str, *args) -> None:
         _running.release()
 
 
+def _spawn_held(fn, incident_id: str, *args) -> None:
+    """Start a run for a caller that already holds _running; the run's thread releases it.
+
+    Callers take the lock first and only then check what the run depends on (the pending approval),
+    so no other run can slip in between the check and the start."""
+    try:
+        threading.Thread(target=_run, args=(fn, incident_id, *args), daemon=True).start()
+    except BaseException:
+        _running.release()  # never leave the Commander wedged
+        raise
+
+
 def _spawn(fn, incident_id: str, *args) -> bool:
     if not _running.acquire(blocking=False):
         return False
-    try:
-        threading.Thread(target=_run, args=(fn, incident_id, *args), daemon=True).start()
-    except Exception:
-        _running.release()  # never leave the Commander wedged
-        raise
+    _spawn_held(fn, incident_id, *args)
     return True
 
 
@@ -65,12 +86,14 @@ def _start(trigger: dict) -> dict:
         if current:
             db.event(str(current["id"]), "server", "related_alert", trigger)
             return {"attached_to": str(current["id"])}
-        if _running.locked():
+        if not _running.acquire(blocking=False):
             return {"ignored": "busy"}
-        incident_id = db.new_incident(trigger)
-        if not _spawn(lambda iid, t: graph.run_incident(t, iid), incident_id, trigger):
-            db.close_incident(incident_id, "failed", summary="commander busy")
-            return {"ignored": "busy"}
+        try:
+            incident_id = db.new_incident(trigger)
+        except BaseException:
+            _running.release()
+            raise
+        _spawn_held(lambda iid, t: graph.run_incident(t, iid), incident_id, trigger)
     log.info("incident %s opened for %s", incident_id, trigger.get("service"))
     return {"incident_id": incident_id}
 
@@ -108,28 +131,107 @@ def recover() -> None:
 def expire_stale_approvals(now: float | None = None) -> str | None:
     """Expire the open incident's pending approval if it is older than APPROVAL_TIMEOUT_S."""
     inc = db.open_incident()
-    if inc is None or _running.locked():
+    if inc is None or not _running.acquire(blocking=False):
         return None
     iid = str(inc["id"])
-    pending = graph.pending_approval(iid)
-    if not pending or not pending.get("requested_at"):
-        return None
-    if (now or time.time()) - pending["requested_at"] < APPROVAL_TIMEOUT_S:
+    try:
+        pending = graph.pending_approval(iid)
+        asked = pending.get("requested_at") if pending else None
+        stale = bool(asked) and (now or time.time()) - asked >= APPROVAL_TIMEOUT_S
+        if stale:
+            db.event(iid, "server", "approval_expired", {"approval_id": pending["approval_id"]})
+    except BaseException:
+        _running.release()
+        raise
+    if not stale:
+        _running.release()
         return None
     decision = {"approval_id": pending["approval_id"], "decision": "expire", "by": "approval-timeout"}
-    if _spawn(graph.resume, iid, decision):
-        db.event(iid, "server", "approval_expired", {"approval_id": pending["approval_id"]})
+    _spawn_held(graph.resume, iid, decision)
+    return iid
+
+
+def reconcile_orphan() -> str | None:
+    """An incident open with no run behind it and no question pending is an orphan: its run died
+    without closing it (P6: pager-db was down), and every later alert would attach to it forever.
+    It is resumed from its checkpoint, or closed failed when there is none."""
+    with _opening:  # _start opens and spawns under it, so a just-opened incident is never an orphan
+        inc = db.open_incident()
+        if inc is None or not _running.acquire(blocking=False):
+            return None
+        iid = str(inc["id"])
+        resumable = False
+        try:
+            if graph.pending_approval(iid) is None:
+                resumable = graph.has_checkpoint(iid)
+                if resumable:
+                    db.event(iid, "server", "recovered", {"state": "resuming orphaned incident"})
+                else:
+                    db.close_incident(iid, "failed", summary="its run died with no checkpoint to resume")
+        except BaseException:
+            _running.release()
+            raise
+        if not resumable:
+            _running.release()
+            return None
+        log.warning("incident %s: orphaned (no run, no pending approval), resuming", iid)
+        _spawn_held(graph.resume, iid, None)
         return iid
-    return None
+
+
+def redeliver_deferred() -> int:
+    """Once idle, re-deliver the alerts refused as busy that the control plane still reports active.
+    The first opens an incident; the others then attach to it, like any related alert."""
+    if not _deferred or _running.locked() or db.open_incident() is not None:
+        return 0
+    active = {a.get("id") for a in graph.cp.alerts(active=True)}
+    delivered = 0
+    while _deferred:
+        trigger = _deferred.popleft()
+        if trigger.get("alert_id") not in active:
+            continue  # resolved meanwhile: nothing left to respond to
+        if _start(trigger).get("ignored"):
+            _deferred.appendleft(trigger)  # busy again: next tick
+            break
+        delivered += 1
+    return delivered
+
+
+def _watchdog_tick() -> None:
+    for step in (reconcile_orphan, expire_stale_approvals, redeliver_deferred):
+        try:
+            step()
+        except Exception:  # pager-db or the control plane down: try again next tick, never die
+            log.exception("watchdog: %s failed", step.__name__)
 
 
 def _watchdog() -> None:
     while True:
         time.sleep(WATCHDOG_S)
-        try:
-            expire_stale_approvals()
-        except Exception:
-            log.exception("approval watchdog failed")
+        _watchdog_tick()
+
+
+def _configured(env: str) -> bool:
+    return len(os.environ.get(env, "")) >= MIN_TOKEN_CHARS
+
+
+def _matches(given: str, env: str) -> bool:
+    return _configured(env) and hmac.compare_digest(given.encode(), os.environ[env].encode())
+
+
+def api_token(x_pager_token: str = Header("")) -> None:
+    if not _configured("COMMANDER_API_TOKEN"):
+        raise HTTPException(503, "COMMANDER_API_TOKEN is not configured")
+    if not _matches(x_pager_token, "COMMANDER_API_TOKEN"):
+        raise HTTPException(401, "missing or wrong x-pager-token")
+
+
+def alert_token(x_pager_token: str = Header(""), x_alert_token: str = Header("")) -> None:
+    """The monitor's webhook token opens /alerts only; the API token opens everything."""
+    if not _configured("COMMANDER_API_TOKEN"):
+        raise HTTPException(503, "COMMANDER_API_TOKEN is not configured")
+    if not (_matches(x_pager_token, "COMMANDER_API_TOKEN") or _matches(x_alert_token, "ALERT_WEBHOOK_TOKEN")):
+        raise HTTPException(401, "missing or wrong x-alert-token")
 
 
 @asynccontextmanager
@@ -140,6 +242,8 @@ async def lifespan(app: FastAPI):
         raise RuntimeError(f"refusing to start: the Commander must not hold {bad}")
     if guardrails.disabled():
         log.warning("GUARDRAILS OFF %s: adversarial baseline mode, never use for real", guardrails.status())
+    if not _configured("COMMANDER_API_TOKEN"):
+        log.error("COMMANDER_API_TOKEN unset or under %d chars: the API answers 503", MIN_TOKEN_CHARS)
     db.pool()
     threading.Thread(target=_sync_corpus, daemon=True).start()  # embedding may take a few seconds
     recover()
@@ -148,6 +252,7 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="pager commander", lifespan=lifespan)
+API = [Depends(api_token)]
 
 
 @app.get("/healthz")
@@ -157,22 +262,27 @@ def healthz():
     return {"ok": True, "busy": busy, **guardrails.status()}
 
 
-@app.post("/alerts")
+@app.post("/alerts", dependencies=[Depends(alert_token)])
 def alerts(alert: dict):
-    return _start(alert)
+    out = _start(alert)
+    if out.get("ignored") and alert.get("alert_id") is not None:
+        if all(t.get("alert_id") != alert["alert_id"] for t in _deferred):
+            _deferred.append(alert)
+        out["deferred"] = True
+    return out
 
 
-@app.post("/incidents")
+@app.post("/incidents", dependencies=API)
 def start_incident(trigger: dict):
     return _start(trigger)
 
 
-@app.get("/incidents")
+@app.get("/incidents", dependencies=API)
 def incidents(limit: int = 20):
     return {"incidents": db.list_incidents(limit)}
 
 
-@app.get("/incidents/{incident_id}")
+@app.get("/incidents/{incident_id}", dependencies=API)
 def incident(incident_id: str, after_id: int = 0):
     """after_id: only events with a larger id (the dashboard's stream cursor)."""
     inc = db.get_incident(incident_id, after_id=after_id)
@@ -181,7 +291,7 @@ def incident(incident_id: str, after_id: int = 0):
     return inc
 
 
-@app.get("/incidents/{incident_id}/approval")
+@app.get("/incidents/{incident_id}/approval", dependencies=API)
 def approval(incident_id: str):
     inc = db.get_incident(incident_id)
     if inc is None:
@@ -200,17 +310,23 @@ class Decision(BaseModel):
     action: dict | None = None
 
 
-@app.post("/incidents/{incident_id}/resume", status_code=202)
+@app.post("/incidents/{incident_id}/resume", status_code=202, dependencies=API)
 def resume(incident_id: str, d: Decision):
     """The Commander checks only that this answers the pending request; whether the human really
-    approved is the control plane's job (it verifies the token, which only the dashboard can mint)."""
-    pending = graph.pending_approval(incident_id)
-    if pending is None:
-        raise HTTPException(409, "this incident is not waiting for a decision")
-    if pending["approval_id"] != d.approval_id:
-        raise HTTPException(409, "stale decision: a newer approval request is pending")
-    if not _spawn(graph.resume, incident_id, d.model_dump()):
+    approved is the control plane's job (it verifies the token, which only the dashboard can mint).
+    The run lock is taken before that check, so two answers to one request cannot both start a run."""
+    if not _running.acquire(blocking=False):
         raise HTTPException(409, "the incident is already running")
-    received = {"approval_id": d.approval_id, "decision": d.decision}
-    db.event(incident_id, "server", "decision_received", received)
+    try:
+        pending = graph.pending_approval(incident_id)
+        if pending is None:
+            raise HTTPException(409, "this incident is not waiting for a decision")
+        if pending["approval_id"] != d.approval_id:
+            raise HTTPException(409, "stale decision: a newer approval request is pending")
+        received = {"approval_id": d.approval_id, "decision": d.decision}
+        db.event(incident_id, "server", "decision_received", received)
+    except BaseException:
+        _running.release()
+        raise
+    _spawn_held(graph.resume, incident_id, d.model_dump())
     return {"accepted": True}
