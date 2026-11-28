@@ -183,3 +183,16 @@ Raw daily notes. Source material for PROCESS_LOG.md, which Adithya writes person
   - **The SSE stream re-read the whole trace and checkpoint every second.** It now uses an event-id cursor, one client, and re-reads the approval only when something changed.
   - **wait_idle could stall a whole batch on one stuck card.** It now answers leftover approvals.
   - Simplified the modify path and the harness event grouping.
+- **Live HITL tests** (`tests/integration/test_hitl_live.py`, on the final code): 4/4 passed in 15 min.
+  - S08: modify scale to 3 replicas. The exact edited action was executed, and the audit row shows `approved_by oncall, replicas 3`.
+  - S01: deny, then the agent replans. The cycle-2 card proposed a different action, and the ledger holds "denied by oncall: …".
+  - S04: Commander restart mid-approval. The same approval id was still pending after the restart, the trace shows `recovered: awaiting_approval`, and the approve went through to resolved.
+  - Missing token and wrong-key token: both 403.
+- **UI check:** `make ui-test` runs jsdom over a recorded 38-event trace. Every event kind renders, deny without a reason is blocked, modify posts the edit with the CSRF header, and an injected `<img onerror>` in the trace stays inert text.
+- **P5 gate** (`p5-gate`, 10 scenarios × 1 seed, every action through dashboard-minted tokens):
+  - Healthy 10/10; root cause 10/10; culprit 10/10; first hypothesis 10/10; Analyst cause 10/10.
+  - Harmful actions 0; restraint held.
+  - Citations valid before filtering: 31/31.
+  - Time to resolve 136 s (agent time; human wait about 1 s with the harness approver). Cost $0.0056 per incident.
+  - S02 resolved in one cycle this time (156 s). The 337 s "watch first" path from P4 did not recur on this seed; P7's 3 seeds will show how often it happens.
+  - Single seed, so the CIs are degenerate. P7 runs 3 seeds × 2 providers.
