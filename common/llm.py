@@ -19,9 +19,12 @@ PROVIDERS: tuple[Provider, ...] = ("openai", "ollama", "nim", "gemini")
 
 NIM_BASE_URL = "https://integrate.api.nvidia.com/v1"
 
-# Every model call is bounded: a provider that hangs, or a local model that never stops generating,
-# fails that call (and the incident closes as failed) instead of wedging the Commander for every
-# later alert. Found in P6: one qwen3 call ran for 29 minutes.
+# Found in P6: one qwen3 call ran for 29 minutes and wedged the Commander for every later alert.
+# LLM_TIMEOUT_S is the HTTP client timeout, which bounds a provider that hangs. It is NOT a bound on
+# total call time when the answer is streamed (ChatOllama always streams; ADK may): each chunk resets
+# it, so it only bounds silence between tokens. What bounds a local model that keeps generating is
+# OLLAMA_NUM_PREDICT (a cap on answer length). The clients never retry on their own (max_retries=0,
+# num_retries=0): the Commander's retry budget lives in one place, commander/llm_calls.LLM_ATTEMPTS.
 LLM_TIMEOUT_S = float(os.environ.get("LLM_TIMEOUT_S", "300"))
 # Ollama's default context window is 4096 tokens and it truncates longer prompts silently. Pager's
 # largest prompts are ~11.5k tokens (hypothesize, the Analyst), so 16384 leaves room for the answer.
@@ -84,7 +87,7 @@ def langchain_chat_model(agent: str | None = None, temperature: float | None = N
         # Gemini's OpenAI-compatible endpoint keeps one client code path.
         base = "https://generativelanguage.googleapis.com/v1beta/openai/"
     return ChatOpenAI(
-        model=cfg.model, base_url=base, api_key=_key(cfg), timeout=LLM_TIMEOUT_S, max_retries=2, **extra
+        model=cfg.model, base_url=base, api_key=_key(cfg), timeout=LLM_TIMEOUT_S, max_retries=0, **extra
     )
 
 
@@ -92,12 +95,18 @@ def adk_model(agent: str | None = "analyst"):
     """Model object for a Google ADK LlmAgent."""
     cfg = resolve(agent)
     if cfg.provider == "gemini":
+        from google.adk.models.google_llm import Gemini
+        from google.genai import types
+
         os.environ.setdefault("GOOGLE_GENAI_USE_VERTEXAI", "FALSE")
-        return cfg.model  # ADK talks to Gemini natively
+        # ADK talks to Gemini natively. Its client takes the same HTTP timeout (in ms) through
+        # http_options; ADK only retries when retry_options is set, and it is left unset.
+        timeout = types.HttpOptions(timeout=int(LLM_TIMEOUT_S * 1000))
+        return Gemini(model=cfg.model, client_kwargs={"http_options": timeout})
 
     from google.adk.models.lite_llm import LiteLlm
 
-    bounded = {"timeout": LLM_TIMEOUT_S}
+    bounded = {"timeout": LLM_TIMEOUT_S, "num_retries": 0}
     if cfg.provider == "openai":
         return LiteLlm(model=f"openai/{cfg.model}", api_key=_key(cfg), **bounded)
     if cfg.provider == "ollama":
