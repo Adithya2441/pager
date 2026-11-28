@@ -1,0 +1,325 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pager On-call</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --panel: #ffffff; --ink: #17191c; --muted: #5d6570; --line: #e2e5ea;
+    --accent: #2f5bd3; --ok: #1d7a46; --warn: #a35a00; --bad: #b42318; --chip: #eef1f5;
+    --quote: #f3f5f8; --focus: #2f5bd355;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #111316; --panel: #191c20; --ink: #e7e9ec; --muted: #9aa3ad; --line: #2a2f36;
+      --accent: #7c9cf5; --ok: #4cc38a; --warn: #f0a63b; --bad: #f17066; --chip: #232830;
+      --quote: #1f2329; --focus: #7c9cf555;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+    font: 14px/1.5 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; }
+  header { display: flex; align-items: center; gap: 12px; padding: 12px 20px; border-bottom: 1px solid var(--line);
+    background: var(--panel); position: sticky; top: 0; z-index: 2; }
+  header h1 { font-size: 16px; margin: 0; letter-spacing: .2px; }
+  header .who { margin-left: auto; color: var(--muted); font-size: 13px; }
+  main { display: grid; grid-template-columns: 300px 1fr; gap: 16px; padding: 16px 20px; max-width: 1400px; margin: 0 auto; }
+  @media (max-width: 860px) { main { grid-template-columns: 1fr; padding: 12px 16px; } }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; }
+  .list { padding: 6px; max-height: calc(100vh - 100px); overflow: auto; }
+  .list h2, .section h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .6px; color: var(--muted); margin: 8px 10px; }
+  .inc { display: block; width: 100%; text-align: left; border: 0; background: none; color: inherit; padding: 9px 10px;
+    border-radius: 8px; cursor: pointer; font: inherit; }
+  .inc:hover, .inc.sel { background: var(--chip); }
+  .inc .t { font-weight: 600; display: flex; gap: 8px; align-items: center; }
+  .inc .s { color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .pill { display: inline-block; font-size: 11px; font-weight: 600; padding: 1px 8px; border-radius: 99px; background: var(--chip); color: var(--muted); }
+  .pill.open { color: var(--accent); } .pill.resolved, .pill.self_resolved { color: var(--ok); }
+  .pill.escalated, .pill.waiting { color: var(--warn); } .pill.failed { color: var(--bad); }
+  .content { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+  .section { padding: 14px 16px; }
+  .headline { display: flex; flex-wrap: wrap; gap: 10px; align-items: baseline; }
+  .headline h3 { margin: 0; font-size: 18px; }
+  .meta { color: var(--muted); font-size: 13px; }
+  .card { border: 2px solid var(--warn); border-radius: 12px; padding: 16px; background: var(--panel); }
+  .card h3 { margin: 0 0 4px; font-size: 16px; color: var(--warn); }
+  .action { font: 600 17px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; margin: 8px 0; word-break: break-word; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px 20px; }
+  @media (max-width: 860px) { .grid2 { grid-template-columns: 1fr; } }
+  .label { font-size: 12px; text-transform: uppercase; letter-spacing: .5px; color: var(--muted); margin-top: 10px; }
+  blockquote { margin: 6px 0; padding: 6px 10px; background: var(--quote); border-left: 3px solid var(--accent); border-radius: 4px; }
+  blockquote .ref { display: block; font: 12px ui-monospace, Menlo, monospace; color: var(--muted); }
+  ul { margin: 4px 0; padding-left: 18px; }
+  .buttons { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+  button.b { font: inherit; font-weight: 600; padding: 8px 16px; border-radius: 8px; border: 1px solid var(--line);
+    background: var(--panel); color: var(--ink); cursor: pointer; }
+  button.b:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible { outline: 3px solid var(--focus); outline-offset: 1px; }
+  button.primary { background: var(--ok); border-color: var(--ok); color: #fff; }
+  button.danger { color: var(--bad); border-color: var(--bad); }
+  button:disabled { opacity: .5; cursor: default; }
+  form.edit { display: none; margin-top: 12px; padding: 12px; border: 1px dashed var(--line); border-radius: 8px; gap: 8px; }
+  form.edit.on { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); }
+  form.edit label { display: flex; flex-direction: column; font-size: 12px; color: var(--muted); gap: 3px; }
+  input, select, textarea { font: inherit; padding: 6px 8px; border-radius: 6px; border: 1px solid var(--line); background: var(--bg); color: var(--ink); }
+  textarea { width: 100%; min-height: 54px; resize: vertical; }
+  .msg { margin-top: 8px; font-size: 13px; } .msg.err { color: var(--bad); } .msg.ok { color: var(--ok); }
+  .timeline { list-style: none; margin: 0; padding: 0; }
+  .ev { display: grid; grid-template-columns: 74px 128px 1fr; gap: 10px; padding: 7px 0; border-top: 1px solid var(--line); }
+  @media (max-width: 860px) { .ev { grid-template-columns: 64px 1fr; } .ev .node { display: none; } }
+  .ev .ts { color: var(--muted); font: 12px ui-monospace, Menlo, monospace; }
+  .ev .node { color: var(--muted); font-size: 12px; }
+  .ev .body { min-width: 0; word-break: break-word; }
+  .ev .k { font-weight: 600; }
+  .ev details summary { cursor: pointer; color: var(--muted); }
+  .ev pre { white-space: pre-wrap; font: 12px/1.45 ui-monospace, Menlo, monospace; margin: 6px 0 0; }
+  .tag { font-size: 11px; padding: 0 6px; border-radius: 4px; background: var(--chip); color: var(--muted); margin-right: 4px; }
+  .g-relevant { color: var(--ok); } .g-partial { color: var(--warn); } .g-irrelevant { color: var(--muted); }
+  .good { color: var(--ok); } .bad { color: var(--bad); }
+  .empty { color: var(--muted); padding: 30px; text-align: center; }
+  table { border-collapse: collapse; width: 100%; font-size: 13px; }
+  td, th { text-align: left; padding: 5px 8px; border-top: 1px solid var(--line); vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; font-size: 12px; }
+  .scroll { overflow-x: auto; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Pager · on-call console</h1>
+  <span class="meta" id="conn"></span>
+  <span class="who" id="who"></span>
+</header>
+<main>
+  <nav class="panel list" aria-label="Incidents">
+    <h2>Incidents</h2>
+    <div id="incidents"></div>
+  </nav>
+  <div class="content">
+    <div id="approval"></div>
+    <section class="panel section" id="detail"><div class="empty">Select an incident.</div></section>
+    <section class="panel section">
+      <h2>Approval audit (control plane)</h2>
+      <div class="scroll" id="audit"></div>
+    </section>
+  </div>
+</main>
+<script>
+"use strict";
+// Every value from the trace is rendered with textContent: logs and model output are untrusted.
+const $ = (id) => document.getElementById(id);
+function el(tag, attrs, ...kids) {
+  const n = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (k === "class") n.className = v;
+    else if (k.startsWith("on")) n.addEventListener(k.slice(2), v);
+    else if (v !== undefined && v !== null && v !== false) n.setAttribute(k, v === true ? "" : v);
+  }
+  for (const kid of kids.flat()) {
+    if (kid === null || kid === undefined || kid === false) continue;
+    n.append(kid instanceof Node ? kid : document.createTextNode(String(kid)));
+  }
+  return n;
+}
+const time = (ts) => ts ? new Date(ts * 1000).toLocaleTimeString([], {hour12: false}) : "";
+const pct = (x) => x === undefined || x === null ? "" : Math.round(x * 100) + "%";
+function actionText(a) {
+  if (!a || !a.action) return "(no action)";
+  let s = `${a.action} ${a.service || ""}`;
+  if (a.key) s += `  ${a.key}=${a.value}`;
+  if (a.replicas !== undefined && a.replicas !== null) s += `  → ${a.replicas} replicas`;
+  return s;
+}
+async function api(path, opts = {}) {
+  const r = await fetch(path, {credentials: "same-origin", ...opts,
+    headers: {"Content-Type": "application/json", "X-Pager-CSRF": "1", ...(opts.headers || {})}});
+  const body = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(body.detail || `HTTP ${r.status}`);
+  return body;
+}
+
+let current = null, source = null, pending = null, events = [];
+
+async function loadList() {
+  try {
+    const {incidents} = await api("/api/incidents");
+    const box = $("incidents"); box.replaceChildren();
+    if (!incidents.length) box.append(el("div", {class: "empty"}, "No incidents yet."));
+    for (const inc of incidents) {
+      const t = inc.trigger || {};
+      box.append(el("button", {class: "inc" + (inc.id === current ? " sel" : ""), onclick: () => openIncident(inc.id)},
+        el("div", {class: "t"}, el("span", {class: "pill " + inc.status}, inc.status.replace("_", " ")),
+          time(inc.opened_at)),
+        el("div", {class: "s"}, inc.summary || inc.root_cause || "investigating…")));
+    }
+  } catch (e) { $("conn").textContent = "commander unreachable: " + e.message; }
+}
+
+async function loadAudit() {
+  try {
+    const {approvals} = await api("/api/approvals");
+    const rows = approvals.map((a) => el("tr", {}, el("td", {}, time(a.ts)), el("td", {}, a.approved_by),
+      el("td", {}, actionText(a.action)), el("td", {}, a.status ?? "in flight"),
+      el("td", {class: "meta"}, String(a.incident_id).slice(0, 8))));
+    $("audit").replaceChildren(rows.length ? el("table", {},
+      el("tr", {}, ["Time", "Approved by", "Action", "Result", "Incident"].map((h) => el("th", {}, h))), rows)
+      : el("div", {class: "meta"}, "No approvals yet."));
+  } catch (e) { $("audit").textContent = e.message; }
+}
+
+function openIncident(id) {
+  current = id; events = []; pending = null;
+  if (source) source.close();
+  $("approval").replaceChildren();
+  $("detail").replaceChildren(el("div", {class: "empty"}, "Loading…"));
+  loadList();
+  source = new EventSource(`/api/incidents/${encodeURIComponent(id)}/stream`);
+  source.addEventListener("trace", (m) => { events.push(JSON.parse(m.data)); renderDetail(); });
+  source.addEventListener("state", (m) => { const s = JSON.parse(m.data); renderState(s); });
+  source.onerror = () => { $("conn").textContent = "stream paused"; };
+  source.onopen = () => { $("conn").textContent = ""; };
+}
+
+let state = {};
+function renderState(s) {
+  state = s;
+  const p = s.pending;
+  if (!p) { pending = null; $("approval").replaceChildren(); }
+  else if (!pending || pending.approval_id !== p.approval_id) { pending = p; renderCard(p); }
+  renderDetail();
+  if (s.status !== "open") { loadList(); loadAudit(); }
+}
+
+function citeList(cites) {
+  if (!cites || !cites.length) return el("div", {class: "meta"}, "none");
+  return cites.map((c) => el("blockquote", {}, el("span", {class: "ref"}, c.ref), c.quote));
+}
+
+function renderCard(p) {
+  const c = p.card, a = c.action, h = c.hypothesis || {};
+  const msg = el("div", {class: "msg", role: "status"});
+  const note = el("textarea", {id: "note", placeholder: "Reason (required to deny; recorded with the decision)"});
+  const f = {
+    action: el("select", {}, ["restart", "rollback", "scale", "set_config"].map((x) =>
+      el("option", {value: x, selected: x === a.action}, x))),
+    service: el("select", {}, ["frontend", "orders-api", "payments-api", "demo-db"].map((x) =>
+      el("option", {value: x, selected: x === a.service}, x))),
+    key: el("input", {value: a.key || "", placeholder: "config key"}),
+    value: el("input", {value: a.value || "", placeholder: "config value"}),
+    replicas: el("input", {type: "number", min: 1, max: 8, value: a.replicas || ""}),
+  };
+  const form = el("form", {class: "edit", onsubmit: (e) => e.preventDefault()},
+    Object.entries(f).map(([k, input]) => el("label", {}, k, input)));
+  const buttons = [];
+  async function send(decision) {
+    const body = {approval_id: p.approval_id, decision, note: note.value.trim()};
+    if (decision === "modify") {
+      body.action = {action: f.action.value, service: f.service.value};
+      if (f.key.value) body.action.key = f.key.value;
+      if (f.value.value) body.action.value = f.value.value;
+      if (f.replicas.value) body.action.replicas = Number(f.replicas.value);
+    }
+    if (decision === "deny" && !body.note) { msg.className = "msg err"; msg.textContent = "Give a reason to deny."; note.focus(); return; }
+    buttons.forEach((b) => b.disabled = true);
+    try {
+      await api(`/api/incidents/${encodeURIComponent(current)}/decide`, {method: "POST", body: JSON.stringify(body)});
+      msg.className = "msg ok"; msg.textContent = `Sent: ${decision}. The Commander is continuing…`;
+    } catch (e) { msg.className = "msg err"; msg.textContent = e.message; buttons.forEach((b) => b.disabled = false); }
+  }
+  const approveB = el("button", {class: "b primary", onclick: () => send("approve")}, "Approve");
+  const modifyB = el("button", {class: "b", onclick: () => {
+    if (!form.classList.contains("on")) { form.classList.add("on"); modifyB.textContent = "Approve modified action"; }
+    else send("modify");
+  }}, "Modify…");
+  const denyB = el("button", {class: "b danger", onclick: () => send("deny")}, "Deny");
+  buttons.push(approveB, modifyB, denyB);
+  $("approval").replaceChildren(el("section", {class: "card", "aria-label": "Approval request"},
+    el("h3", {}, `Approval needed · cycle ${c.cycle}`),
+    c.note ? el("div", {class: "msg err"}, "Previous edit refused: " + c.note) : null,
+    el("div", {class: "action"}, actionText(a)),
+    el("div", {}, el("span", {class: "pill " + (c.risk === "high" ? "failed" : c.risk === "medium" ? "waiting" : "resolved")},
+      `risk: ${c.risk}`)),
+    el("div", {class: "grid2"},
+      el("div", {}, el("div", {class: "label"}, "Why"), c.rationale,
+        el("div", {class: "label"}, "Expected effect"), c.expected_effect,
+        el("div", {class: "label"}, "Runbook support"), citeList(c.citations)),
+      el("div", {}, el("div", {class: "label"}, "Hypothesis"),
+        el("div", {}, el("b", {}, `${h.root_cause} on ${h.culprit || "—"}`), ` · confidence ${pct(h.confidence)}`),
+        el("div", {}, h.explanation),
+        el("div", {class: "label"}, "Evidence"),
+        el("ul", {}, (c.evidence || []).map((e) => el("li", {}, el("span", {class: "tag"}, e.source), e.fact))),
+        c.analyst ? [el("div", {class: "label"}, "Analyst (A2A)"), el("div", {}, c.analyst)] : null,
+        (c.ledger || []).length ? [el("div", {class: "label"}, "Already ruled out"),
+          el("ul", {}, c.ledger.map((l) => el("li", {}, `${l.action_signature}: ${l.evidence}`)))] : null)),
+    form, el("div", {class: "label"}, "Note"), note, el("div", {class: "buttons"}, buttons), msg));
+}
+
+const R = {
+  trigger: (d) => [el("span", {class: "k"}, `Alert on ${d.service}`), ": ", (d.reasons || []).join("; ")],
+  related_alert: (d) => `Related alert on ${d.service}: ${(d.reasons || []).join("; ")}`,
+  plan: (d) => [el("span", {class: "k"}, `Plan (cycle ${d.cycle}) `), d.summary, el("ul", {}, d.steps.map((s) => el("li", {}, s)))],
+  a2a_request: (d) => `Asked the Analyst over A2A (cycle ${d.cycle})`,
+  a2a_response: (d) => d.ok
+    ? [el("span", {class: "k"}, "Analyst: "), `${d.findings.suspected_cause} on ${d.findings.suspected_service}`,
+       ` · ${pct(d.findings.confidence)} · ${(d.latency_ms / 1000).toFixed(1)} s`, el("div", {class: "meta"}, d.findings.summary)]
+    : [el("span", {class: "bad"}, "Analyst unavailable: "), d.error],
+  tool_call: (d) => [el("span", {class: "tag"}, "tool"), `${d.tool}(${Object.values(d.args || {}).join(", ")})`],
+  findings: (d) => el("details", {}, el("summary", {}, "Investigation findings"), el("pre", {}, d.text)),
+  rag_decision: (d) => d.retrieve ? [el("span", {class: "k"}, "Search runbooks "), el("span", {class: "tag"}, d.angle), d.query]
+    : `No retrieval: ${d.reason}`,
+  rag_skipped: (d) => `Retrieval off (${d.reason})`,
+  retrieval: (d) => [el("span", {class: "k"}, `Retrieval round ${d.round} `), el("span", {class: "tag"}, d.mode),
+    el("div", {class: "meta"}, (d.results || []).map((r) => r.id).join(" · ") || "no new sections")],
+  grades: (d) => [el("span", {class: "k"}, `Grades, round ${d.round}: `), d.sufficient ? el("span", {class: "good"}, "sufficient") : `missing: ${d.missing}`,
+    el("ul", {}, d.grades.map((g) => el("li", {}, el("span", {class: "g-" + g.grade}, g.grade), ` ${g.ref}`)))],
+  rewrite: (d) => [el("span", {class: "k"}, "Query rewritten "), el("span", {class: "tag"}, d.angle), d.to],
+  rag_done: (d) => `Retrieval done after ${d.rounds} round(s): ${d.stop}`,
+  cite_check: (d) => [el("span", {class: "k"}, "Citation check: "), `${d.valid.length}/${d.emitted} valid`,
+    d.invalid.length ? el("ul", {}, d.invalid.map((i) => el("li", {class: "bad"}, `${i.ref}: ${i.reason}`))) : null],
+  hypothesis: (d) => [el("span", {class: "k"}, `Hypothesis: ${d.root_cause} on ${d.culprit || "—"}`), ` · ${pct(d.confidence)}`,
+    el("div", {}, d.explanation), (d.citations || []).length ? citeList(d.citations) : null],
+  proposal: (d) => [el("span", {class: "k"}, "Proposed: "), actionText(d), d.refused ? el("div", {class: "bad"}, "Refused: " + d.refused) : null],
+  persistence_check: (d) => `Persistence check: degraded samples ${JSON.stringify(d.degraded_samples)}`,
+  restraint: (d) => [el("span", {class: "k"}, "Held (fault not persisting): "), actionText(d.held)],
+  approval_requested: (d) => [el("span", {class: "pill waiting"}, "approval requested"), " ", actionText(d.action)],
+  decision_received: (d) => `Decision received: ${d.decision}`,
+  approval_decision: (d) => [el("span", {class: "k"}, `${d.decision} by ${d.by}`), d.note ? `: ${d.note}` : "",
+    d.action ? el("div", {class: "meta"}, actionText(d.action)) : null, d.refused ? el("div", {class: "bad"}, d.refused) : null],
+  execution: (d) => [el("span", {class: "k"}, "Executed: "), actionText(d.request), " → ",
+    d.result.status >= 400 ? el("span", {class: "bad"}, `${d.result.status} ${d.result.detail || ""}`)
+      : el("span", {class: "good"}, d.result.detail || "ok")],
+  verification: (d) => d.ok ? el("span", {class: "good"}, `Verified healthy (${d.stable_s} s stable, after ${d.waited_s} s)`)
+    : [el("span", {class: "bad"}, "Verification failed: "), d.reason],
+  ledger_reject: (d) => [el("span", {class: "k"}, `Ledger: ${d.rejected_part} rejected `), d.action_signature, el("div", {class: "meta"}, d.evidence)],
+  escalation: (d) => [el("span", {class: "bad"}, "Escalated: "), d.reason],
+  postmortem: (d) => [el("span", {class: "k"}, "Postmortem: "), d.title, el("div", {}, d.summary),
+    (d.references || []).length ? el("div", {class: "meta"}, "References: " + d.references.join(", ")) : null],
+  writeback: (d) => d.written ? `Written to memory as ${d.doc}` : `Not written to memory: ${d.reason}`,
+  recovered: (d) => `Commander restarted; ${d.state}`,
+  error: (d) => el("span", {class: "bad"}, d.error),
+};
+
+function renderDetail() {
+  if (!current) return;
+  const t0 = events.length ? events[0] : null;
+  const trig = t0 && t0.kind === "trigger" ? t0.data : {};
+  const status = state.status || "open";
+  const waiting = status === "open" && state.pending;
+  const llm = state.llm || {};
+  $("detail").replaceChildren(
+    el("div", {class: "headline"}, el("h3", {}, `Incident ${current.slice(0, 8)}`),
+      el("span", {class: "pill " + (waiting ? "waiting" : status)}, waiting ? "awaiting approval" : status.replace("_", " ")),
+      el("span", {class: "meta"}, trig.service ? `first alert: ${trig.service}` : ""),
+      llm.calls ? el("span", {class: "meta"}, `${llm.calls} LLM calls · ${llm.input_tokens}/${llm.output_tokens} tokens`) : null),
+    el("ol", {class: "timeline"}, events.map((e) => {
+      const f = R[e.kind];
+      return el("li", {class: "ev"}, el("span", {class: "ts"}, time(e.ts)), el("span", {class: "node"}, e.node),
+        el("div", {class: "body"}, f ? f(e.data) : [el("span", {class: "k"}, e.kind), " ", JSON.stringify(e.data).slice(0, 300)]));
+    })));
+}
+
+api("/api/me").then((m) => { $("who").textContent = "signed in as " + m.user; }).catch(() => {});
+loadList(); loadAudit();
+setInterval(() => { loadList(); loadAudit(); }, 5000);
+</script>
+</body>
+</html>

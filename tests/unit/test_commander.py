@@ -110,7 +110,7 @@ class FakeCP:
         self.fixed_after = fixed_after
         self.executed = []
 
-    def execute(self, action, actor, reason):
+    def execute(self, action, actor, reason, token=""):
         self.executed.append(action)
         return {"status": 200, "ok": True}
 
@@ -119,7 +119,7 @@ class FakeCP:
         return {"services": {"frontend": {"breaches": [] if healthy else ["error rate 30% > 5%"]}}}
 
 
-def test_red_herring_is_corrected_on_the_second_cycle(monkeypatch):
+def test_red_herring_is_corrected_on_the_second_cycle(monkeypatch, drive):
     """Cycle 1 blames the frontend deploy, verify fails, reflect disproves it, cycle 2 fixes payments."""
     events = []
     monkeypatch.setattr(graph.db, "event", lambda *a: events.append(a))
@@ -184,7 +184,8 @@ def test_red_herring_is_corrected_on_the_second_cycle(monkeypatch):
         return out
 
     monkeypatch.setattr(graph, "structured", fake_structured)
-    final = graph.build().invoke({"incident_id": "test", "trigger": {"service": "frontend"}})
+    final, approvals = drive({"incident_id": "test", "trigger": {"service": "frontend"}})
+    assert len(approvals) == 2  # one human decision per mutating action
 
     assert final["status"] == "resolved"
     assert [e["outcome"] for e in final["ledger"]] == ["rejected", "confirmed"]

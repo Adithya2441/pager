@@ -164,3 +164,22 @@ Raw daily notes. Source material for PROCESS_LOG.md, which Adithya writes person
   - Run 1 (S01) resolved and wrote back `pm-learned-2026-11-28-0050b0ee`.
   - Run 2 (S01 again) retrieved that postmortem and cited `pm-learned-2026-11-28-0050b0ee#summary`, and the citation passed cite-check.
   - F5 is therefore demonstrated end to end: incident → verified postmortem → corpus → a later incident cites it.
+
+## 2026-11-27 — P5 Human-in-the-loop approvals and durability
+- **Design:** request_approval → approve (`interrupt()`) → execute | deny → plan | refused edit → request_approval. The dashboard mints HMAC tokens (G3); the control plane verifies them on every agent action and records single-use nonces in an `approvals` table (who, what, when, result). The Commander has no key and its image lacks the token module.
+- **Server:** an incident waiting for a human counts as "open" (new alerts attach to it, and `/healthz` reports busy). New endpoints read the pending decision and resume with one. On startup the server resumes open incidents instead of marking them failed.
+- **Security bug found while bringing the stack up:** `.env` held only the `.env.example` comment for APPROVAL_HMAC_KEY. Both services were therefore using public template text as the signing key.
+  - The `:?` compose guard did not catch it, because the value wasn't empty.
+  - Fix: generated a real 64-char key, without echoing it. `key_from_env()` now rejects keys that are short, start with `#` or contain whitespace, so it fails closed, and a test locks this in.
+  - Lesson: check secrets by structure, not just by length.
+- **Smoke run on S04:** agent proposed `set_config DB_HOST=demo-db` → the dashboard API (as `oncall`) minted a token → the Commander carried it → the control plane verified it, executed, and logged `approved_by oncall, status 200` → verified → resolved. Human wait was 1.9 s, and 139 s of agent time.
+- **Fifth review** (/code-review high, P5 working tree): 10 findings, all fixed, with regression tests.
+  - **Approvals never expired,** so an unanswered card wedged the Commander for every later alert. A watchdog now expires a request after `APPROVAL_TIMEOUT_S` (15 min): the incident escalates, no action is taken, and the Commander is free again.
+  - **recheck ran only before the human wait.** A new `reconfirm` node repeats the persistence check when the approval took longer than 60 s, so a fault that cleared while the card was open gets held instead of acted on.
+  - **Expiry was checked before the replay lookup.** A crash-recovered execute more than 5 minutes later would have got 403, and a successful fix would have gone on the ledger as rejected. The replay table is now consulted first; only new uses must be fresh.
+  - **Unexpected exceptions left the nonce "in flight" forever.** Every failure is now recorded.
+  - **`modify` with `action: null` crashed the node.** It now returns a refused edit and re-asks.
+  - **The dashboard accepted `to_rev` in a modify,** but the Commander drops it, so the token could never match. It is now rejected with 422.
+  - **The SSE stream re-read the whole trace and checkpoint every second.** It now uses an event-id cursor, one client, and re-reads the approval only when something changed.
+  - **wait_idle could stall a whole batch on one stuck card.** It now answers leftover approvals.
+  - Simplified the modify path and the harness event grouping.
