@@ -22,6 +22,18 @@ jobs:
       - run: uv run ruff format --check .
       - run: uv run pytest -q -m "not live"
 
+  ui:
+    # Headless DOM test of the dashboard page (jsdom, pinned by tests/ui/package-lock.json).
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: tests/ui/package-lock.json
+      - run: make ui-test
+
   secrets:
     runs-on: ubuntu-latest
     permissions:
@@ -34,3 +46,4 @@ jobs:
       - uses: gitleaks/gitleaks-action@v2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_CONFIG: .gitleaks.toml  # default rules + an allowlist for the fake canaries only
