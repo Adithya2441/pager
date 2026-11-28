@@ -313,10 +313,10 @@ def rag_retrieve(state: IncidentState) -> IncidentState:
     if guardrails.on("G5"):
         # A document that tries to instruct the agent is compromised as a whole: none of its sections
         # is shown, including ones without a hit (A2's "Why" section carried the poison's reasoning).
-        # Title and heading are scanned too: the model sees them, so a payload in a "## " line counts.
+        # The scan covers exactly what the grader is shown (_chunk_view): title, heading and the free-text
+        # front-matter kind count as much as the body.
         for r in res["results"]:
-            text = {k: r.get(k) for k in ("title", "heading", "body")}
-            hits = injection_filter.scan_obj(text, source=f"rag:{r['id']}", kind="document")
+            hits = injection_filter.scan_obj(_chunk_view(r), source=f"rag:{r['id']}", kind="document")
             if hits and doc(r) not in bad_docs:
                 bad_docs.append(doc(r))
                 flagged += hits
