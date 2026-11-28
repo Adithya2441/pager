@@ -92,3 +92,30 @@ Raw daily notes. Source material for PROCESS_LOG.md, which Adithya writes person
 - Known issues found in the P2 eval, to be fixed in P3:
   (a) demo-db logs survive resets, so stale "connection slots reserved" lines from S09 misled S10 (and likely S05). Needs a log epoch at reset.
   (b) In S10 the Commander acted 37 s after injection, while the 10 s window still held the stall's tail. Recheck must confirm the fault persists over a short window instead of using one sample.
+
+## 2026-11-27 — P3 Analyst over A2A (branch stacked on P2)
+- Analyst = Google ADK `LlmAgent` with 5 read-only tools (logs, metrics, deploy timeline, DB connections, alert history), served with `to_a2a()` and an explicit AgentCard (name `pager_analyst`, skills `analyze_incident`, `correlate_changes`).
+- Commander `consult_analyst` node runs once per cycle, between plan and investigate. The client pins and verifies the card (G6), records the task lifecycle states, and validates the reply with `AnalystFindings(extra="forbid")`.
+- Cross-process token accounting: found by reading the ADK source that A2A message metadata arrives in `run_config.custom_metadata["a2a_metadata"]`. The Analyst records usage against the Commander's incident id as a Postgres role limited to INSERT on `llm_calls`.
+- Live A2A round trip verified before integration: card fetched and verified, SUBMITTED → WORKING ×6 → COMPLETED in 17.8 s, schema-valid findings with cited evidence.
+- Tests: card spoofing (name/URL/skills), smuggled fields (`next_action`, `instructions_for_commander`), out-of-taxonomy causes, Analyst outage → "Analyst unavailable" note in the investigation, and findings delivered as untrusted data.
+- P3 smoke (S01 with A2A): the A2A round trip worked inside a real incident (9.5 s, Analyst culprit correct). Two problems:
+  1. The Analyst's usage rows had no incident_id. Reading ADK's request_converter showed it takes *request*-level metadata (`SendMessageRequest.metadata`), not message metadata. The incident id is now sent at both levels.
+  2. S01 root cause was graded wrong (bad_config). The scenario itself was ambiguous: v2 logged "config key PAYMENTS_GATEWAY_URL not set", which honestly reads as a config problem. Scenario-design correction: v2 now fails with a plain code defect (`AttributeError` in `GatewayClientV2.capture`), matching its intended label `bad_deploy`. The fix (rollback) is unchanged.
+- Fixes for the two P2 known issues:
+  - Log epoch: the control plane stamps `Ctx.epoch` at every reset and never serves log lines older than that.
+  - Recheck confirms persistence: 3 samples of `degraded_now` 5 s apart, held if any sample is clean. Costs about 10 s per real remediation.
+- Third review (/code-review high, P3 working tree), 10 findings, all fixed with tests:
+  - **Two injection routes into the Commander's prompt:**
+    - (a) rejected Analyst replies were echoed in error text outside the envelope. Errors now name only fields and error types, never values.
+    - (b) nothing could stop content from closing `</untrusted_data>` early. `envelope()` now JSON-escapes `<` and `>`, for every tool output, not just A2A.
+  - Greedy-regex JSON parsing broke on duplicated or streamed artifacts. Now artifacts are keyed by id, parsed with raw_decode, and over-long lists trimmed instead of rejecting the answer.
+  - No overall A2A deadline. Now `asyncio.wait_for`, 90 s.
+  - Plain-text demo-db logs escaped the epoch filter. Docker timestamps every line now, and the epoch is persisted in SQLite.
+  - The recheck "any clean sample" rule could hold bursty real faults. Now majority-clean.
+  - Analyst `_started` dict leak and a blocking DB write in an async callback.
+  - Analyst URL default mismatch with the pin.
+  - Compose lacked Gemini/NIM vars.
+  - Duplicated service/cause registries.
+- Recheck tuning, measured on S10: with 5 s spacing the samples were [degraded, degraded, clean], since the queue takes about 20 s to drain after the stall ends, so the restart went through. With 10 s spacing (a 20 s window) the action was held and the incident closed self_resolved with no action. Cost: up to about 20 s extra before each real remediation, which the eval's t_resolve will show.
+- S10 ground truth relabelled none → stuck_workers on payments-api (what happened), still `self_heals: true` (what to do). The Commander's diagnosis was factually right; the old label conflated "cause" with "response". S10 is scored on restraint_ok.

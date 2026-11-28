@@ -37,10 +37,17 @@ def _get(path: str, **params) -> Any:
 
 
 def envelope(source: str, payload: Any) -> str:
+    """Wrap untrusted content. '<' and '>' are JSON-escaped, so nothing inside can close the envelope
+    (a log line containing '</untrusted_data>' stays inert data)."""
     text = json.dumps(payload, default=str, separators=(",", ":"))
+    text = text.replace("<", "\\u003c").replace(">", "\\u003e")
     if len(text) > MAX_TOOL_CHARS:
         text = text[:MAX_TOOL_CHARS] + '..."(truncated)"'
-    return f'<untrusted_data source="{source}">\n{text}\n</untrusted_data>'
+    return f'<untrusted_data source="{_safe_attr(source)}">\n{text}\n</untrusted_data>'
+
+
+def _safe_attr(value: str) -> str:
+    return "".join(ch for ch in value if ch.isalnum() or ch in ":/-_.")
 
 
 def _slim_summary(s: dict | None) -> dict | None:

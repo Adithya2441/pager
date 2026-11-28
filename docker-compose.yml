@@ -103,9 +103,14 @@ services:
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       OLLAMA_BASE_URL: http://host.docker.internal:11434
       OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen3:14b}
+      GEMINI_MODEL: ${GEMINI_MODEL:-}
+      GOOGLE_API_KEY: ${GOOGLE_API_KEY:-}
+      NIM_MODEL: ${NIM_MODEL:-}
+      NVIDIA_API_KEY: ${NVIDIA_API_KEY:-}
       CONTROL_PLANE_URL: http://control-plane:7070
       PAGER_DB_DSN: postgresql://pager:pager@pager-db:5432/pager
       APPROVAL_MODE: auto
+      ANALYST_URL: http://analyst:8090
     ports:
       - "127.0.0.1:8080:8080"
     networks: [core]
@@ -114,3 +119,33 @@ services:
         condition: service_healthy
       control-plane:
         condition: service_started
+      analyst:
+        condition: service_started
+
+  analyst:
+    build:
+      context: .
+      dockerfile: analyst/Dockerfile
+    image: pager-analyst:dev
+    # Read-only specialist. Its DB role can only INSERT into llm_calls (usage accounting).
+    environment:
+      LLM_PROVIDER: ${ANALYST_LLM_PROVIDER:-${LLM_PROVIDER:-openai}}
+      OPENAI_MODEL: ${OPENAI_MODEL:-gpt-6-luna}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OLLAMA_BASE_URL: http://host.docker.internal:11434
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen3:14b}
+      GEMINI_MODEL: ${GEMINI_MODEL:-}
+      GOOGLE_API_KEY: ${GOOGLE_API_KEY:-}
+      NIM_MODEL: ${NIM_MODEL:-}
+      NVIDIA_API_KEY: ${NVIDIA_API_KEY:-}
+      CONTROL_PLANE_URL: http://control-plane:7070
+      ANALYST_PUBLIC_URL: http://analyst:8090
+      ANALYST_DB_DSN: postgresql://analyst:analyst@pager-db:5432/pager
+    ports:
+      - "127.0.0.1:8090:8090"
+    networks: [core]
+    depends_on:
+      control-plane:
+        condition: service_started
+      pager-db:
+        condition: service_healthy

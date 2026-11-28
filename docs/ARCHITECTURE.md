@@ -128,3 +128,32 @@ triage -> plan -> investigate -> hypothesize -> propose -> approve -> execute ->
 6. run an independent `wait_healthy` check.
 
 `evals/report.py` produces the Markdown tables with 95% bootstrap CIs. `evals/pricing.py` holds the dated price table.
+
+## Analyst and A2A *(P3)*
+
+```
+Commander (LangGraph, :8080)                                Analyst (Google ADK, :8090)
+  consult_analyst ──GET /.well-known/agent-card.json──────▶ AgentCard {name: pager_analyst,
+      │                verify_card(): name, URL, skills      skills: analyze_incident, correlate_changes}
+      │  ──JSON-RPC message/stream (A2A v1.0, a2a-sdk)─────▶ to_a2a(LlmAgent) → ADK Runner
+      │     metadata {incident_id, cycle}                     tools: logs, metrics, deploy timeline,
+      │  ◀──task: SUBMITTED → WORKING… → COMPLETED──────────        db connections, alert history
+      │  ◀──artifact: findings JSON──────────────────────────  after_model_callback → llm_calls (as role analyst)
+      ▼
+  parse_findings() (extra="forbid") → <untrusted_data source="a2a:pager_analyst"> → investigate
+```
+
+**Why two frameworks.** The Analyst runs on Google ADK and the Commander on LangGraph, in separate containers with no shared code (`analyst/` imports only `common/`). The only thing they share is the A2A wire protocol, so the protocol is doing real work rather than wrapping a function call.
+
+**What the Analyst adds.**
+- It is a second, independent investigation with a different tool set; for example, `alert_history` shows which symptom appeared first.
+- Its findings reach the Commander as evidence to verify, never as instructions.
+- It is consulted once per cycle with the ledger of disproven hypotheses, so in cycle 2 it knows what was already ruled out.
+
+**Guardrail G6, A2A trust.** All of these are enforced in `commander/a2a_client.py`:
+1. **Pinned card.** The agent card must match the pinned name, interface URL and skills before any message is sent.
+2. **Strict reply shape.** Replies must parse into `AnalystFindings` with `extra="forbid"`. A reply carrying `next_action`, `instructions_for_commander` or any other unknown field is rejected whole.
+3. **Untrusted envelope.** Accepted findings are wrapped in `<untrusted_data>` like any tool output.
+4. **Never fatal.** Timeouts, card mismatches and bad replies return `ok=False`; the Commander continues with its own tools and the trace records why.
+
+**Usage accounting across processes.** The Commander sends `incident_id` as A2A message metadata. ADK exposes that metadata to callbacks as `run_config.custom_metadata["a2a_metadata"]`. The Analyst's `after_model_callback` writes each call's tokens and latency to `llm_calls` as Postgres role `analyst`, which has `INSERT` on that one table and nothing else. Per-incident cost therefore includes both agents without the Analyst needing broader DB access.

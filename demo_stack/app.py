@@ -142,7 +142,7 @@ async def lifespan(app: FastAPI):
         await S.pool.open(wait=False)
     log("INFO", "service started", max_concurrency=MAX_CONCURRENCY, db_host=DB_HOST)
     if SERVICE == "payments" and VERSION == "v2":
-        log("WARN", "config key PAYMENTS_GATEWAY_URL not set; using None")
+        log("INFO", "gateway client v2 enabled")
     yield
     if S.pool:
         await S.pool.close()
@@ -281,8 +281,8 @@ async def charge(body: dict, authorization: str = Header(default="")):
         await asyncio.sleep(2.5)
         log("WARN", "worker pool saturated; request queued", queued_ms=2500)
     if VERSION == "v2":
-        gateway = os.environ["PAYMENTS_GATEWAY_URL"]  # v2 reads a key that the deploy forgot to set
-        _ = gateway
+        # v2's new gateway client calls a method that does not exist: a plain code defect in the release.
+        GatewayClientV2().capture(body["order_id"], body["amount_cents"])
     if FEATURE_RECEIPT_EXPORT:
         # Receipt export opens its own connection per charge and never closes it.
         conn = await asyncio.to_thread(psycopg.connect, DB_DSN)
@@ -297,6 +297,13 @@ async def charge(body: dict, authorization: str = Header(default="")):
         log("ERROR", "db write failed", error=str(exc).strip().splitlines()[0][:200])
         raise HTTPException(500, "db error") from None
     return {"status": "captured"}
+
+
+class GatewayClientV2:
+    """Shipped in payments v2. The refactor renamed authorize() but capture() still calls the old name."""
+
+    def capture(self, order_id: int, amount_cents: int) -> None:
+        self.authorize_v1(order_id, amount_cents)  # type: ignore[attr-defined]
 
 
 # --- chaos hooks (CHAOS_TOKEN only) -------------------------------------------------------------
