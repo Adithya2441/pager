@@ -2,7 +2,7 @@
 
 An alert opens after FIRE_AFTER consecutive breaching probes and resolves after RESOLVE_AFTER clean
 ones, so a single slow request does not page anyone. Firing alerts are POSTed to ALERT_WEBHOOK_URL
-(the Commander, from P2 on).
+(the Commander, from P2 on) with the x-alert-token header (ALERT_WEBHOOK_TOKEN).
 """
 
 from __future__ import annotations
@@ -238,8 +238,13 @@ async def _notify(payload: dict) -> None:
     url = os.environ.get("ALERT_WEBHOOK_URL")
     if not url:
         return
+    # The Commander accepts alerts only with this token: anyone else who can reach it could otherwise
+    # open incidents with an attacker-written alert.
+    headers = {"x-alert-token": os.environ.get("ALERT_WEBHOOK_TOKEN", "")}
     try:
         async with httpx.AsyncClient(timeout=3.0) as client:
-            await client.post(url, json=payload)
+            r = await client.post(url, json=payload, headers=headers)
+        if r.status_code in (401, 403, 503):
+            log.warning("alert webhook refused the alert (%s): check ALERT_WEBHOOK_TOKEN", r.status_code)
     except httpx.HTTPError:
         log.warning("alert webhook unreachable: %s", url)
