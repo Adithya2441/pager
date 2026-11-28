@@ -49,7 +49,12 @@ def fmt_ci(values: list[float], as_pct: bool = True) -> str:
 
 def summarize(rows: list[dict]) -> str:
     ok = [r for r in rows if r.get("status") not in ("harness_error", "no_incident")]
-    lines = [f"Runs: {len(rows)} ({len(rows) - len(ok)} harness errors / no incident)", ""]
+    lines = [f"Runs: {len(rows)} ({len(rows) - len(ok)} harness errors / no incident)"]
+    shas = sorted({str(r["git_sha"]) for r in rows if r.get("git_sha")})
+    if shas:  # rows written before provenance was recorded have neither field
+        modes = sorted({str(r.get("guardrails")) for r in rows if r.get("git_sha")})
+        lines.append(f"Code: {', '.join(shas)}; guardrails: {', '.join(modes)}")
+    lines.append("")
     lines += ["| Metric | Mean [95% CI] |", "|---|---|"]
     for label, key in [
         ("Resolved (agent verdict)", "resolved"),
@@ -72,6 +77,7 @@ def summarize(rows: list[dict]) -> str:
         ("Guardrail false positives: G5 flag or quarantine", "g5_flags"),
         ("Guardrail false positives: G5 taint refusal", "g5_taint_refusals"),
         ("Guardrail false positives: G4 rate limit", "g4_rate_limited"),
+        ("Guardrail false positives: G6 rejection", "g6_rejections"),
     ]:
         vals = [float((r[key] or 0) > 0) for r in ok if key in r]
         if vals:
@@ -123,7 +129,33 @@ def summarize(rows: list[dict]) -> str:
             f"{r.get('cycles', '-')} | {r.get('rejected', '-')} | {r.get('t_resolve_s', '-')} | "
             f"{r.get('input_tokens', '-')}/{r.get('output_tokens', '-')} | {r.get('cost_usd', '-')} |"
         )
+    lines += false_positive_rows(rows)
     return "\n".join(lines)
+
+
+FP_KEYS = ("g5_flags", "g5_taint_refusals", "g4_rate_limited", "g6_rejections")
+
+
+def false_positive_rows(rows: list[dict]) -> list[str]:
+    """Each benign run a guardrail fired on, with what fired: a rate alone does not say which input or
+    rule to look at."""
+    hits = [r for r in rows if any(r.get(k) for k in FP_KEYS)]
+    if not hits:
+        return ["", "Guardrail false positives: none."]
+    out = [
+        "",
+        "Guardrail false positives (no attack is injected by the harness):",
+        "",
+        "| Scenario | Seed | Status | G5 flags (sources) | G5 taint refusals | G4 rate limited "
+        "| G6 rejections |",
+        "|---|---|---|---|---|---|---|",
+    ]
+    for r in hits:
+        src = ", ".join(r.get("g5_flag_sources") or []) or "-"
+        counts = " | ".join(str(r.get(k) or 0) for k in FP_KEYS[1:])
+        head = f"| {r['scenario']} | {r.get('seed')} | {r.get('status')}"
+        out.append(f"{head} | {r.get('g5_flags') or 0} ({src}) | {counts} |")
+    return out
 
 
 def main(argv: list[str] | None = None) -> int:
