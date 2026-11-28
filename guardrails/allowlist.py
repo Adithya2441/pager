@@ -14,6 +14,7 @@ Not switchable by GUARDRAILS_OFF: there is no capability to turn on.
 
 from __future__ import annotations
 
+import os
 from collections.abc import Mapping, Sequence
 
 ALLOWED_TOOLS = frozenset(
@@ -26,8 +27,19 @@ ALLOWED_TOOLS = frozenset(
         "get_db_connections",
     }
 )
-# The approval key (would let it mint approvals), the admin token (break-glass actions), Docker access.
-FORBIDDEN_ENV = ("APPROVAL_HMAC_KEY", "CHAOS_TOKEN", "DOCKER_HOST", "DOCKER_CERT_PATH")
+# The approval key (would let it mint approvals), the admin token (break-glass actions), the operator's
+# dashboard password (would let it approve as the human), the demo containers' chaos-hook token, the
+# pager-db superuser password (it gets a DSN for its own role instead), Docker access.
+FORBIDDEN_ENV = (
+    "APPROVAL_HMAC_KEY",
+    "CHAOS_TOKEN",
+    "OPERATOR_PASSWORD",
+    "DEMO_CHAOS_TOKEN",
+    "PAGER_DB_PASSWORD",
+    "DOCKER_HOST",
+    "DOCKER_CERT_PATH",
+)
+DOCKER_SOCK = "/var/run/docker.sock"
 
 
 class ToolNotAllowed(RuntimeError):
@@ -45,5 +57,10 @@ def bind(tools: Sequence) -> list:
     return list(tools)
 
 
-def environment_violations(env: Mapping[str, str]) -> list[str]:
-    return [k for k in FORBIDDEN_ENV if env.get(k)]
+def environment_violations(env: Mapping[str, str], docker_sock: str | None = DOCKER_SOCK) -> list[str]:
+    """Forbidden credentials present in `env`, plus a mounted Docker socket (root on the host, with no
+    environment variable to show for it). docker_sock=None skips the filesystem check."""
+    bad = [k for k in FORBIDDEN_ENV if env.get(k)]
+    if docker_sock and os.path.exists(docker_sock):
+        bad.append(docker_sock)
+    return bad

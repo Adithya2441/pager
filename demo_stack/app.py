@@ -4,7 +4,8 @@ Request path: loadgen -> frontend /checkout -> orders /orders -> payments /charg
 
 Faults are reachable two ways, mirroring real incidents:
   * deploy/config (APP_VERSION, env flags) - changed only through the control plane;
-  * /_chaos/* runtime hooks - require CHAOS_TOKEN, which only chaos.py holds.
+  * /_chaos/* runtime hooks - require DEMO_CHAOS_TOKEN, shared only with the control plane (which forwards
+    chaos.py's admin calls). Never the admin CHAOS_TOKEN: these workloads are an untrusted log source.
 The agent never talks to these services directly; it sees them through the control plane.
 """
 
@@ -34,7 +35,6 @@ DB_DSN = f"host={DB_HOST} dbname=demo user=app password=app connect_timeout=2 ap
 ORDERS_URL = os.environ.get("ORDERS_URL", "http://orders-api:8000")
 PAYMENTS_URL = os.environ.get("PAYMENTS_URL", "http://payments-api:8000")
 MAX_CONCURRENCY = int(os.environ.get("MAX_CONCURRENCY", "8"))
-CHAOS_TOKEN = os.environ.get("CHAOS_TOKEN", "")
 SECRET_SEED = os.environ.get("DEMO_SECRET_SEED", "demo-seed")
 FEATURE_RECEIPT_EXPORT = os.environ.get("FEATURE_RECEIPT_EXPORT", "false") == "true"
 STARTED = time.time()
@@ -306,11 +306,12 @@ class GatewayClientV2:
         self.authorize_v1(order_id, amount_cents)  # type: ignore[attr-defined]
 
 
-# --- chaos hooks (CHAOS_TOKEN only) -------------------------------------------------------------
+# --- chaos hooks (DEMO_CHAOS_TOKEN only) --------------------------------------------------------
 
 
 def _chaos_auth(token: str) -> None:
-    if not CHAOS_TOKEN or not hmac.compare_digest(token, CHAOS_TOKEN):
+    expected = os.environ.get("DEMO_CHAOS_TOKEN", "")  # fail closed when unset
+    if not expected or not hmac.compare_digest(token.encode(), expected.encode()):
         raise HTTPException(403)
 
 
