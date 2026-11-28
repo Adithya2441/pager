@@ -145,3 +145,22 @@ Raw daily notes. Source material for PROCESS_LOG.md, which Adithya writes person
   - **RAG metrics read 0% instead of n/a in the RAG-off ablation.** They are now None when RAG is skipped.
   - Removed dead ellipsis code, and switched upsert to executemany.
 - I stopped the gate that was running during the review after one scenario (S01 resolved, kept in `evals/results/p4-gate-prereview/`) and reran it on the fixed code.
+- **P4 gate** (`evals/results/p4-gate`, 10 scenarios × 1 seed, OpenAI gpt-6-luna): **passed**.
+  - S04 used 2 retrieval rounds: a symptom query, then a fix-angle rewrite to `rb-config-change`.
+  - Citation validity before filtering was 26/26 = 100%.
+  - The system was healthy afterwards in 10/10 runs; culprit correct in 10/10; no harmful actions; restraint held on S10.
+  - Retrieval: 2.1 rounds per incident on average; 9 of 10 runs reached "sufficient" (S07 hit the round cap).
+  - Cost was $0.0063 per incident, against $0.0048 in P3, because of the extra RAG calls. Time to resolve was 153 s, against 145 s.
+- **Two root-cause regressions against P3, both taxonomy-boundary cases** where the diagnosis text and fix were right but the label was the neighbouring category:
+  - **S06 was labelled bad_config, truth auth_failure.** The rotation was done through config, and the Analyst said bad_config too.
+  - **S02 was labelled bad_deploy, truth memory_leak.** It is a release that leaks; OOM could not be confirmed between restarts. The model chose "watch" in cycle 1 because the container looked healthy between restarts. The ledger forced action in cycle 2, which rolled back. That is self-correction working, but it cost 337 s.
+  - **Root cause:** the hints did not say which category wins when two fit. I clarified them in `common/taxonomy.py`: classify by failure mechanism, not by the kind of change. The Analyst's instruction previously had only the category names, so it now gets the same definitions.
+  - Ground truth is unchanged.
+  - **Caveat:** this clarification was found by looking at eval results, so P7's 3-seed runs are the real test of it.
+- **Taxonomy check** (`p4-taxonomy`: S01, S02, S06): all three were classified correctly (bad_deploy, memory_leak, auth_failure), with 11/11 citations valid. S02 still takes 337 s.
+  - Cause: the model "watches" in cycle 1 because the container looks healthy between OOM restarts, then acts in cycle 2.
+  - It is a known limitation; candidate fix for P6/P7: treat a rising restart count as proof that the fault persists.
+- **Long-term memory** (`p4-memory`, `--memory accumulate`, learned rows cleared first):
+  - Run 1 (S01) resolved and wrote back `pm-learned-2026-11-28-0050b0ee`.
+  - Run 2 (S01 again) retrieved that postmortem and cited `pm-learned-2026-11-28-0050b0ee#summary`, and the citation passed cite-check.
+  - F5 is therefore demonstrated end to end: incident → verified postmortem → corpus → a later incident cites it.
