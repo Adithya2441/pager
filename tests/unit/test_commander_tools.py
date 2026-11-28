@@ -3,6 +3,8 @@
 The graph tests mock tools away; these make sure the tools themselves parse, envelope and degrade.
 """
 
+import json
+
 import httpx
 import pytest
 
@@ -84,6 +86,17 @@ def test_logs_tool_passes_filters(fake_cp):
 
 
 def test_tool_output_is_truncated(fake_cp):
+    """Whole records are dropped, so what the model sees (and G5 scans) is still valid JSON; a
+    payload without one list is cut and marked."""
     fake_cp["/deploys"] = lambda r: httpx.Response(200, json={"revisions": ["x" * 100] * 200})
     out = t.get_deploy_history.invoke({})
-    assert "(truncated)" in out and len(out) < t.MAX_TOOL_CHARS + 200
+    body = json.loads(out.split("\n")[1])
+    assert len(out) < t.MAX_TOOL_CHARS + 200 and body["omitted"] > 100 and body["revisions"]
+    blob = t.envelope("x", {"a": "y" * 9000, "b": "z"})
+    assert "(truncated)" in blob and blob.endswith("</untrusted_data>")
+
+
+def test_logs_keep_their_newest_records_when_trimmed():
+    logs = {"records": [{"msg": f"line {i}", "pad": "p" * 100} for i in range(200)]}
+    body = json.loads(t.envelope("logs", logs).split("\n")[1])
+    assert body["records"][-1]["msg"] == "line 199" and body["omitted"] > 0

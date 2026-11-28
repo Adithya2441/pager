@@ -8,11 +8,13 @@ from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMe
 from pydantic import BaseModel
 
 from commander import db
-from commander.tools.control_plane import READ_TOOLS, READ_TOOLS_BY_NAME
+from commander.tools.control_plane import MAX_TOOL_CHARS, READ_TOOLS, READ_TOOLS_BY_NAME
 from common.llm import langchain_chat_model, resolve
 from guardrails import allowlist
+from guardrails.output_schema import scrub
 
 MAX_TOOL_CALLS = 10
+TRACE_RESULT_CHARS = MAX_TOOL_CHARS + 200  # all the model saw, kept in the trace (scrubbed of secrets)
 
 
 def _record(incident_id: str | None, node: str, msg: AIMessage, started: float) -> None:
@@ -68,7 +70,13 @@ def tool_loop(messages: list[BaseMessage], *, node: str, incident_id: str | None
                 result = f"tool error: {type(exc).__name__}: {str(exc)[:300]}"
             if incident_id:
                 kind = "tool_call" if tool else "tool_refused"
-                db.event(incident_id, node, kind, {"tool": str(tc["name"])[:80], "args": tc["args"]})
+                seen = scrub(str(result)[:TRACE_RESULT_CHARS])[0]
+                db.event(
+                    incident_id,
+                    node,
+                    kind,
+                    {"tool": str(tc["name"])[:80], "args": tc["args"], "result": seen},
+                )
             transcript.append(ToolMessage(content=str(result), tool_call_id=tc["id"], name=tc["name"]))
         if calls >= MAX_TOOL_CALLS:
             transcript.append(HumanMessage("Tool budget used. Summarize your findings now."))

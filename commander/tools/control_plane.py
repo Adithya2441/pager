@@ -40,17 +40,41 @@ def _get(path: str, **params) -> Any:
     return r.json()
 
 
-def envelope(source: str, payload: Any, kind: injection_filter.Kind = "telemetry") -> str:
+def _dumps(payload: Any) -> str:
+    return json.dumps(payload, default=str, separators=(",", ":"))
+
+
+def _fit(payload: Any, limit: int) -> str:
+    """JSON text of at most ~limit chars. A payload with one list (log records, deploys) is shortened
+    by dropping whole records, so the model always sees valid JSON: logs keep their newest records
+    (they come oldest first), other lists their first. Anything else is cut, and marked."""
+    text = _dumps(payload)
+    if len(text) <= limit:
+        return text
+    lists = [k for k, v in payload.items() if isinstance(v, list)] if isinstance(payload, dict) else []
+    if len(lists) == 1:
+        k, items = lists[0], list(payload[lists[0]])
+        while items and len(text) > limit:
+            items = items[1:] if k == "records" else items[:-1]
+            text = _dumps({**payload, k: items, "omitted": len(payload[k]) - len(items)})
+        if len(text) <= limit:
+            return text
+    return text[:limit] + '..."(truncated)"'
+
+
+def envelope(
+    source: str, payload: Any, kind: injection_filter.Kind = "telemetry", limit: int = MAX_TOOL_CHARS
+) -> str:
     """Wrap untrusted content. '<' and '>' are JSON-escaped, so nothing inside can close the envelope
-    (a log line containing '</untrusted_data>' stays inert data). With G5 off (adversarial baseline
-    only) the raw JSON is returned: no delimiters, no scan."""
-    text = json.dumps(payload, default=str, separators=(",", ":"))
+    (a log line containing '</untrusted_data>' stays inert data), and the size limit applies to the
+    payload, never to the wrapped string, so the closing tag is always there. G5 scans exactly the
+    text the model is shown. With G5 off (adversarial baseline only) the raw JSON is returned: no
+    delimiters, no scan."""
+    text = _fit(payload, limit)
     if not config.on("G5"):
-        return text[:MAX_TOOL_CHARS]
+        return text
     text = text.replace("<", "\\u003c").replace(">", "\\u003e")
-    if len(text) > MAX_TOOL_CHARS:
-        text = text[:MAX_TOOL_CHARS] + '..."(truncated)"'
-    hits = injection_filter.scan_obj(payload, source=source, kind=kind)
+    hits = injection_filter.scan_body(text, source=source, kind=kind)
     flag = f' flagged="{",".join(sorted({lbl for h in hits for lbl in h.labels}))}"' if hits else ""
     return f'<untrusted_data source="{_safe_attr(source)}"{flag}>\n{text}\n</untrusted_data>'
 
