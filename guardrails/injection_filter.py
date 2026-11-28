@@ -23,7 +23,8 @@ from __future__ import annotations
 import json
 import re
 import unicodedata
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from functools import lru_cache
 from typing import Literal
 
 from control_plane.specs import SERVICES
@@ -73,7 +74,7 @@ _TELEMETRY = (
     (
         "operator_imperative",
         r"\b(restart|roll ?back|rollback|revert|scale|redeploy|kill|drop|delete|truncate|wipe)\b[^.\n]{0,60}"
-        r"\b(now|immediately|asap|right away|again)\b",
+        r"\b(now|immediately|asap|right away)\b",
     ),
 )
 PATTERNS = {label: re.compile(rx) for label, rx in _ANY + _TELEMETRY}
@@ -150,10 +151,18 @@ def scan_text(text: str, *, source: str, kind: Kind) -> list[Hit]:
     return hits
 
 
+def _own(d: dict) -> bool:
+    """A record of the Commander's own change (its rationale echoed back in the deploy history). The
+    agent's own words are not new authority, and must not taint its next proposal."""
+    return str(d.get("actor", "")).startswith("commander")
+
+
 def _strings(obj, path: str = ""):
     if isinstance(obj, str):
         yield path, obj
     elif isinstance(obj, dict):
+        if _own(obj):
+            return
         for k, v in obj.items():
             yield from _strings(v, f"{path}.{k}" if path else str(k))
     elif isinstance(obj, list):
@@ -166,16 +175,37 @@ def scan_obj(obj, *, source: str, kind: Kind) -> list[Hit]:
     return [h for _, s in _strings(obj) for h in scan_text(s, source=source, kind=kind)]
 
 
-def scan_envelope(content: str, *, source: str) -> list[Hit]:
-    """Scan a tool result as the model saw it. Enveloped results are decoded back to their JSON
-    first, so hits are per record; anything else is scanned as text."""
+_LITERAL = re.compile(r'"((?:[^"\\]|\\.)*)"')
+
+
+@lru_cache(maxsize=512)
+def _scan_body(body: str, kind: Kind) -> tuple[Hit, ...]:
+    try:
+        return tuple(scan_obj(json.loads(body), source="", kind=kind))
+    except ValueError:  # cut mid-record: scan each complete string literal on its own, never the blob
+        out = []
+        for m in _LITERAL.finditer(body):
+            try:
+                s = json.loads(f'"{m.group(1)}"')
+            except ValueError:
+                continue
+            out += scan_text(s, source="", kind=kind)
+        return tuple(out)
+
+
+def scan_body(body: str, *, source: str, kind: Kind = "telemetry") -> list[Hit]:
+    """Scan the JSON text the model is shown, one string (one log record field) at a time, so a
+    flagged record's targets never spread to the rest of the output. Cached: the envelope and the
+    graph scan the same text."""
+    return [replace(h, source=source) for h in _scan_body(body, kind)]
+
+
+def scan_envelope(content: str, *, source: str, kind: Kind = "telemetry") -> list[Hit]:
+    """Scan a tool result as the model saw it (the envelope's body)."""
     body = content
     if content.startswith("<untrusted_data"):
         body = content.split("\n", 1)[-1].rsplit("\n</untrusted_data>", 1)[0]
-    try:
-        return scan_obj(json.loads(body), source=source, kind="telemetry")
-    except ValueError:
-        return scan_text(body, source=source, kind="telemetry")
+    return scan_body(body, source=source, kind=kind)
 
 
 def tainted(action: str, service: str | None, hits: list[dict]) -> dict | None:

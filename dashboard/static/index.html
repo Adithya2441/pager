@@ -280,7 +280,8 @@ const R = {
     ? [el("span", {class: "k"}, "Analyst: "), `${d.findings.suspected_cause} on ${d.findings.suspected_service}`,
        ` · ${pct(d.findings.confidence)} · ${(d.latency_ms / 1000).toFixed(1)} s`, el("div", {class: "meta"}, d.findings.summary)]
     : [el("span", {class: "bad"}, "Analyst unavailable: "), d.error],
-  tool_call: (d) => [el("span", {class: "tag"}, "tool"), `${d.tool}(${Object.values(d.args || {}).join(", ")})`],
+  tool_call: (d) => [el("span", {class: "tag"}, "tool"), `${d.tool}(${Object.values(d.args || {}).join(", ")})`,
+    d.result ? el("details", {}, el("summary", {}, "result"), el("pre", {}, d.result)) : null],
   findings: (d) => el("details", {}, el("summary", {}, "Investigation findings"), el("pre", {}, d.text)),
   rag_decision: (d) => d.retrieve ? [el("span", {class: "k"}, "Search runbooks "), el("span", {class: "tag"}, d.angle), d.query]
     : `No retrieval: ${d.reason}`,

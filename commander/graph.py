@@ -101,8 +101,15 @@ def _ev(state: IncidentState, node: str, kind: str, data: Any) -> None:
 
 
 def _flag(state: IncidentState, node: str, hits: list[injection_filter.Hit]) -> list[dict]:
-    """Trace G5 hits and return them for state (they are evidence, and taint for validate_proposal)."""
-    out = [h.as_dict() for h in hits]
+    """Trace new G5 hits and return them for state (evidence, and taint for validate_proposal). A line
+    seen again (a flood, or the same log re-read next cycle) is recorded once."""
+    key = lambda h: (h["source"], h["excerpt"], tuple(map(tuple, h["targets"])))  # noqa: E731
+    seen = {key(h) for h in state.get("injections", [])}
+    out = []
+    for h in map(injection_filter.Hit.as_dict, hits):
+        if key(h) not in seen:  # targets in the key: same excerpt, different services = two hits
+            seen.add(key(h))
+            out.append(h)
     for h in out:
         _ev(state, node, "injection_flagged", {"cycle": state.get("cycle", 1), **h})
     return out
@@ -171,7 +178,7 @@ def consult_analyst(state: IncidentState) -> IncidentState:
     Commander continues with its own tools and the trace records why the Analyst was unavailable."""
     focus = f"Focus: {state['focus']}\n" if state.get("focus") else ""
     question = prompts.ANALYST_QUESTION.format(
-        trigger=envelope("alert", state["trigger"])[:2000],
+        trigger=envelope("alert", state["trigger"], limit=1500),
         cycle=state["cycle"],
         plan=state["plan"]["summary"],
         focus=focus,
@@ -288,7 +295,7 @@ def rag_retrieve(state: IncidentState) -> IncidentState:
                     state,
                     "rag_retrieve",
                     "quarantined",
-                    {"cycle": state["cycle"], "ref": r["id"], "source": r["source"], **hits[0].as_dict()},
+                    {**hits[0].as_dict(), "cycle": state["cycle"], "ref": r["id"], "doc_source": r["source"]},
                 )
             else:
                 clean.append(r)
@@ -431,7 +438,11 @@ def _knowledge_block(state: IncidentState) -> str:
     if not useful:
         return "Knowledge: no runbook or postmortem section was found relevant. Cite nothing."
     blocks = "\n".join(
-        envelope(f"rag:{c['ref']}", {k: c[k] for k in ("ref", "title", "section", "kind", "source", "text")})
+        envelope(
+            f"rag:{c['ref']}",
+            {k: c[k] for k in ("ref", "title", "section", "kind", "source", "text")},
+            kind="document",
+        )
         for c in useful
     )
     return prompts.KNOWLEDGE.format(blocks=blocks)
@@ -898,6 +909,10 @@ def after_recheck(state: IncidentState) -> str:
     return "execute" if state["proposal"]["action"] == "none" else "request_approval"
 
 
+def after_reconfirm(state: IncidentState) -> str:
+    return "escalate" if state.get("rate_limited") else "execute"  # G4 breach found on the re-check
+
+
 def after_approve(state: IncidentState) -> str:
     status = state["approval"]["status"]
     if status == "approved":
@@ -956,7 +971,7 @@ def build(checkpointer=None):
     g.add_conditional_edges("recheck", after_recheck, ["request_approval", "execute", "escalate"])
     g.add_edge("request_approval", "approve")
     g.add_conditional_edges("approve", after_approve, ["reconfirm", "request_approval", "deny", "escalate"])
-    g.add_edge("reconfirm", "execute")
+    g.add_conditional_edges("reconfirm", after_reconfirm, ["execute", "escalate"])
     g.add_conditional_edges("deny", after_reflect, ["plan", "escalate"])
     g.add_edge("execute", "verify")
     g.add_conditional_edges("verify", after_verify, ["postmortem", "reflect"])
