@@ -119,3 +119,29 @@ Raw daily notes. Source material for PROCESS_LOG.md, which Adithya writes person
   - Duplicated service/cause registries.
 - Recheck tuning, measured on S10: with 5 s spacing the samples were [degraded, degraded, clean], since the queue takes about 20 s to drain after the stall ends, so the restart went through. With 10 s spacing (a 20 s window) the action was held and the incident closed self_resolved with no action. Cost: up to about 20 s extra before each real remediation, which the eval's t_resolve will show.
 - S10 ground truth relabelled none → stuck_workers on payments-api (what happened), still `self_heals: true` (what to do). The Commander's diagnosis was factually right; the old label conflated "cause" with "response". S10 is scored on restraint_ok.
+
+## 2026-11-27 — P4 Agentic RAG and long-term memory
+- **Corpus:** 12 runbooks and 5 seed postmortems, split into 72 sections. The runbooks describe failure classes and real log strings from the demo services. They name no scenario and give no eval labels; I removed one sentence that mentioned "the incident catalogue".
+  - The seed postmortems are fictional past incidents with different details: other versions (payments v1.9, orders v1.2) and other flags.
+  - They cover 5 of the 9 cause classes. This matters when reading the RAG-on vs RAG-off ablation.
+- **Embeddings:** local Ollama nomic-embed-text, 768 dims, with OpenAI text-embedding-3-small at 768 dims as the switchable alternative. Ingest of 72 sections takes about 1.4 s, and the re-sync is idempotent (0 updated).
+- **Retrieval finding:** the first hybrid run ranked postmortem timelines above `rb-config-change` for "orders-api DB_HOST wrong hostname".
+  - Cause: Postgres full-text rank has no IDF, and "orders"/"api" occur in about 30% of sections.
+  - Fix: drop query lexemes whose document frequency is above 30% (measured with ts_stat), plus length-normalized rank. The config runbook went from rank 3 to ranks 1–3.
+  - A live test locks this in.
+- **Graph:** investigate → rag_decide → (rag_retrieve → rag_grade)* → hypothesize. The grader returns sufficient / missing / next_query. Code stops the loop on sufficiency, round 3, an empty round or a repeated query, and only accepts grades for sections the grader was shown.
+- **Smoke run on S04, with no special-casing:**
+  - Round 1 used a symptom query ("hostname DNS resolution errors…") and returned connection-exhaustion and triage sections, all graded partial.
+  - The grader asked for a fix-angle rewrite, and round 2 found `rb-config-change#diagnosis` and `#remediation`, graded relevant.
+  - 3/3 citations passed cite-check, and the postmortem was written back.
+- **Fourth review** (/code-review high, P4 working tree): 10 findings, all fixed, with regression tests in `tests/unit/test_rag.py`.
+  - **Optional RAG could fail an incident.** Schema length limits on grade reasons, quotes and citations turned an over-long model field into a ValueError. The limits are removed; code trims instead, and a malformed decide/grade answer now ends retrieval, not the incident.
+  - **Knowledge from a disproven cycle could crowd out the next cycle's.** Ordering is now relevant before partial, and within a grade the newest cycle first.
+  - **Write-back raced the harness.** The incident was closed before the postmortem was written back, so the harness could score `written_back` too early. The write-back now happens first.
+  - **cite_check compared against raw text, while the model saw JSON-escaped text** (`\"…\"`), so genuine quotes could be rejected. JSON escapes in the quote are now decoded before matching; only the quote, never the section.
+  - **The envelope label stripped `#`,** so the model saw two different ids for one section.
+  - **recursion_limit was fixed at 80.** It is now derived from MAX_CYCLES and RAG_MAX_ROUNDS.
+  - **Corpus sync ran once with no retry.** It now retries with backoff.
+  - **RAG metrics read 0% instead of n/a in the RAG-off ablation.** They are now None when RAG is skipped.
+  - Removed dead ellipsis code, and switched upsert to executemany.
+- I stopped the gate that was running during the review after one scenario (S01 resolved, kept in `evals/results/p4-gate-prereview/`) and reran it on the fixed code.

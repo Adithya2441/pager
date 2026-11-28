@@ -134,6 +134,8 @@ def test_red_herring_is_corrected_on_the_second_cycle(monkeypatch):
     monkeypatch.setattr(graph, "VERIFY_TIMEOUT_S", 0.05)
     monkeypatch.setattr(graph, "VERIFY_POLL_S", 0.01)
     monkeypatch.setattr(graph, "RECHECK_INTERVAL_S", 0)
+    monkeypatch.setattr(graph, "RAG_ENABLED", False)  # RAG has its own scripted test (test_rag.py)
+    monkeypatch.setattr(graph.writeback, "write", lambda *a, **k: {"written": False})
     fake = FakeCP(fixed_after=2)  # the frontend rollback does nothing; the payments fix does
     monkeypatch.setattr(graph, "cp", fake)
 

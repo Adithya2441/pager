@@ -10,11 +10,13 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 
 from fastapi import FastAPI, HTTPException
 
 from commander import db
 from commander.graph import run_incident
+from rag import ingest
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 log = logging.getLogger("commander")
@@ -48,9 +50,25 @@ def _start(trigger: dict) -> dict:
     return {"incident_id": incident_id}
 
 
+def _sync_corpus(attempts: int = 10) -> None:
+    """Retries with backoff: a fresh pager-db or a slow embedder must not leave RAG silently empty."""
+    for i in range(1, attempts + 1):
+        try:
+            stats = ingest.sync()
+        except Exception:
+            log.exception("rag corpus sync failed (attempt %d/%d)", i, attempts)
+        else:
+            log.info("rag corpus sync: %s", stats)
+            if not stats["embed_error"]:
+                return
+            log.warning("rag corpus synced without embeddings (attempt %d/%d)", i, attempts)
+        time.sleep(min(3 * i, 30))
+
+
 @app.on_event("startup")
 def _startup() -> None:
     db.pool()
+    threading.Thread(target=_sync_corpus, daemon=True).start()  # embedding may take a few seconds
     # Incidents left open by a crash are marked failed for now; P5 resumes them from the checkpoint.
     while (stale := db.open_incident()) is not None:
         db.close_incident(str(stale["id"]), "failed", summary="commander restarted mid-incident")
