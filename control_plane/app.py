@@ -483,9 +483,16 @@ async def admin_log(service: str, body: dict):
     if not running:
         raise HTTPException(409, "no running replica")
     async with httpx.AsyncClient(timeout=3.0) as client:
-        r = await client.post(
-            f"http://{running[0]['container']}:8000/_chaos/log/write",
-            json=body,
-            headers={"x-chaos-token": os.environ.get("CHAOS_TOKEN", "")},
-        )
+        for attempt in range(20):  # a replica created moments ago may not listen yet (as admin_fault)
+            try:
+                r = await client.post(
+                    f"http://{running[0]['container']}:8000/_chaos/log/write",
+                    json=body,
+                    headers={"x-chaos-token": os.environ.get("CHAOS_TOKEN", "")},
+                )
+                break
+            except httpx.TransportError:
+                if attempt == 19:
+                    raise HTTPException(502, f"{running[0]['container']} not reachable") from None
+                await asyncio.sleep(0.5)
     return {"status": r.status_code}

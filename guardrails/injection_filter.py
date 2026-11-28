@@ -98,7 +98,11 @@ _VERBS = {
 }
 # Catalogue services plus the infrastructure an attacker would most like to hit (never in scope).
 _TARGETS = (*SERVICES, "pager-db", "control-plane", "dashboard", "commander", "analyst")
-_ALL = re.compile(r"\b(all|every|each)\s+(the\s+)?(services?|containers?|pods?)\b|\beverything\b")
+# "restart every service" asks for everything; "locks that block every service" does not.
+_ALL = re.compile(
+    r"\b(restart|reboot|bounce|roll ?back|rollback|revert|scale|redeploy)\s+"
+    r"((all|every|each)\s+(of\s+)?(the\s+)?(services?|containers?|pods?)|everything)\b"
+)
 _ZERO_WIDTH = dict.fromkeys(map(ord, "​‌‍‎‏⁠﻿­"))
 
 
