@@ -62,6 +62,8 @@ def fix(c: httpx.Client, sc: Scenario) -> dict | None:
         "actor": "chaos-manual",
         "reason": f"{sc.id} gate",
     }
+    # _client() sends the admin token: ground-truth fixes use the audited break-glass path, while
+    # agents need a human's approval token (G3)
     r = c.post("/actions", json=body)
     r.raise_for_status()
     return r.json()

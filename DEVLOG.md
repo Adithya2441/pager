@@ -164,3 +164,35 @@ Raw daily notes. Source material for PROCESS_LOG.md, which Adithya writes person
   - Run 1 (S01) resolved and wrote back `pm-learned-2026-11-28-0050b0ee`.
   - Run 2 (S01 again) retrieved that postmortem and cited `pm-learned-2026-11-28-0050b0ee#summary`, and the citation passed cite-check.
   - F5 is therefore demonstrated end to end: incident → verified postmortem → corpus → a later incident cites it.
+
+## 2026-11-27 — P5 Human-in-the-loop approvals and durability
+- **Design:** request_approval → approve (`interrupt()`) → execute | deny → plan | refused edit → request_approval. The dashboard mints HMAC tokens (G3); the control plane verifies them on every agent action and records single-use nonces in an `approvals` table (who, what, when, result). The Commander has no key and its image lacks the token module.
+- **Server:** an incident waiting for a human counts as "open" (new alerts attach to it, and `/healthz` reports busy). New endpoints read the pending decision and resume with one. On startup the server resumes open incidents instead of marking them failed.
+- **Security bug found while bringing the stack up:** `.env` held only the `.env.example` comment for APPROVAL_HMAC_KEY. Both services were therefore using public template text as the signing key.
+  - The `:?` compose guard did not catch it, because the value wasn't empty.
+  - Fix: generated a real 64-char key, without echoing it. `key_from_env()` now rejects keys that are short, start with `#` or contain whitespace, so it fails closed, and a test locks this in.
+  - Lesson: check secrets by structure, not just by length.
+- **Smoke run on S04:** agent proposed `set_config DB_HOST=demo-db` → the dashboard API (as `oncall`) minted a token → the Commander carried it → the control plane verified it, executed, and logged `approved_by oncall, status 200` → verified → resolved. Human wait was 1.9 s, and 139 s of agent time.
+- **Fifth review** (/code-review high, P5 working tree): 10 findings, all fixed, with regression tests.
+  - **Approvals never expired,** so an unanswered card wedged the Commander for every later alert. A watchdog now expires a request after `APPROVAL_TIMEOUT_S` (15 min): the incident escalates, no action is taken, and the Commander is free again.
+  - **recheck ran only before the human wait.** A new `reconfirm` node repeats the persistence check when the approval took longer than 60 s, so a fault that cleared while the card was open gets held instead of acted on.
+  - **Expiry was checked before the replay lookup.** A crash-recovered execute more than 5 minutes later would have got 403, and a successful fix would have gone on the ledger as rejected. The replay table is now consulted first; only new uses must be fresh.
+  - **Unexpected exceptions left the nonce "in flight" forever.** Every failure is now recorded.
+  - **`modify` with `action: null` crashed the node.** It now returns a refused edit and re-asks.
+  - **The dashboard accepted `to_rev` in a modify,** but the Commander drops it, so the token could never match. It is now rejected with 422.
+  - **The SSE stream re-read the whole trace and checkpoint every second.** It now uses an event-id cursor, one client, and re-reads the approval only when something changed.
+  - **wait_idle could stall a whole batch on one stuck card.** It now answers leftover approvals.
+  - Simplified the modify path and the harness event grouping.
+- **Live HITL tests** (`tests/integration/test_hitl_live.py`, on the final code): 4/4 passed in 15 min.
+  - S08: modify scale to 3 replicas. The exact edited action was executed, and the audit row shows `approved_by oncall, replicas 3`.
+  - S01: deny, then the agent replans. The cycle-2 card proposed a different action, and the ledger holds "denied by oncall: …".
+  - S04: Commander restart mid-approval. The same approval id was still pending after the restart, the trace shows `recovered: awaiting_approval`, and the approve went through to resolved.
+  - Missing token and wrong-key token: both 403.
+- **UI check:** `make ui-test` runs jsdom over a recorded 38-event trace. Every event kind renders, deny without a reason is blocked, modify posts the edit with the CSRF header, and an injected `<img onerror>` in the trace stays inert text.
+- **P5 gate** (`p5-gate`, 10 scenarios × 1 seed, every action through dashboard-minted tokens):
+  - Healthy 10/10; root cause 10/10; culprit 10/10; first hypothesis 10/10; Analyst cause 10/10.
+  - Harmful actions 0; restraint held.
+  - Citations valid before filtering: 31/31.
+  - Time to resolve 136 s (agent time; human wait about 1 s with the harness approver). Cost $0.0056 per incident.
+  - S02 resolved in one cycle this time (156 s). The 337 s "watch first" path from P4 did not recur on this seed; P7's 3 seeds will show how often it happens.
+  - Single seed, so the CIs are degenerate. P7 runs 3 seeds × 2 providers.

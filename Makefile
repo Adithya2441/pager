@@ -1,6 +1,7 @@
-.PHONY: sync test lint fmt up down logs reset gate scenarios spike-a2a spike-graph
+.PHONY: sync test lint fmt up down logs reset gate scenarios spike-a2a spike-graph ui-test
 sync:        ; uv sync
 test:        ; uv run pytest -q -m "not live"
+ui-test:     ; cd tests/ui && npm install --no-save --silent && node dashboard_dom.test.js
 lint:        ; uv run ruff check . && uv run ruff format --check .
 fmt:         ; uv run ruff check . --fix && uv run ruff format .
 up:          ; docker compose up -d --build

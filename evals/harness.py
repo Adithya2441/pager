@@ -4,6 +4,10 @@
 
 For each (scenario, seed): reset -> inject -> the monitor alerts the Commander on its own -> wait for
 the incident to close -> score it against the scenario's ground truth -> independent health check.
+
+Approvals: the harness plays the on-call human through the dashboard's own API (same auth, same token
+minting as a click on Approve), with policy "approve as proposed", so the scores measure the agent's
+choices while the full G3 token path runs on every action.
 Rows go to evals/results/<tag>/runs.jsonl; summarize with evals.report.
 """
 
@@ -25,6 +29,7 @@ from evals.pricing import cost_usd
 from rag import ingest
 
 COMMANDER = os.environ.get("COMMANDER_URL", "http://127.0.0.1:8080")
+DASHBOARD = os.environ.get("DASHBOARD_URL", "http://127.0.0.1:8000")
 RESULTS = Path(__file__).parent / "results"
 INCIDENT_TIMEOUT_S = 15 * 60
 
@@ -34,11 +39,16 @@ def _commander() -> httpx.Client:
 
 
 def wait_idle(timeout_s: float = 600) -> None:
+    """Wait until no incident is open. A leftover incident waiting for approval (e.g. from a run that
+    timed out) is answered with the same policy, so one stuck card never stalls the whole batch."""
     deadline = time.time() + timeout_s
     with _commander() as c:
         while time.time() < deadline:
             if not c.get("/healthz").json()["busy"]:
                 return
+            for inc in c.get("/incidents", params={"limit": 3}).json()["incidents"]:
+                if inc["status"] == "open":
+                    approve_pending(str(inc["id"]))
             time.sleep(3)
     raise TimeoutError("commander still busy")
 
@@ -54,6 +64,22 @@ def wait_incident(since: float, timeout_s: float = 180) -> str | None:
     return None
 
 
+def _dashboard() -> httpx.Client:
+    auth = (os.environ.get("OPERATOR_USER", "oncall"), os.environ.get("OPERATOR_PASSWORD", ""))
+    return httpx.Client(base_url=DASHBOARD, timeout=30.0, auth=auth, headers={"X-Pager-CSRF": "1"})
+
+
+def approve_pending(incident_id: str) -> bool:
+    """Approve the pending request, if any, exactly as the dashboard's Approve button does."""
+    with _dashboard() as d:
+        pending = d.get(f"/api/incidents/{incident_id}").json().get("pending")
+        if not pending:
+            return False
+        body = {"approval_id": pending["approval_id"], "decision": "approve", "note": "eval: as proposed"}
+        r = d.post(f"/api/incidents/{incident_id}/decide", json=body)
+        return r.status_code == 200
+
+
 def wait_closed(incident_id: str, timeout_s: float = INCIDENT_TIMEOUT_S) -> dict:
     deadline = time.time() + timeout_s
     with _commander() as c:
@@ -61,7 +87,8 @@ def wait_closed(incident_id: str, timeout_s: float = INCIDENT_TIMEOUT_S) -> dict
             inc = c.get(f"/incidents/{incident_id}").json()
             if inc["status"] != "open":
                 return inc
-            time.sleep(5)
+            approve_pending(incident_id)
+            time.sleep(2)
     raise TimeoutError(f"incident {incident_id} still open after {timeout_s}s")
 
 
@@ -83,6 +110,9 @@ def score(sc: Scenario, inc: dict, t_inject: float) -> dict:
     emitted = sum(c["emitted"] for c in cites)
     valid_refs = [v["ref"] for c in cites for v in c["valid"]]
     grades = [x for g in by_kind.get("grades", []) for x in g["grades"]]
+    asked = {e["data"]["approval_id"]: e["ts"] for e in events if e["kind"] == "approval_requested"}
+    decided = [e for e in events if e["kind"] == "approval_decision"]
+    human_wait = sum(e["ts"] - asked[e["data"]["id"]] for e in decided if e["data"]["id"] in asked)
     a2a = by_kind.get("a2a_response", [])
     first_a2a = next((r for r in a2a if r.get("ok")), None)
     analyst_tokens = sum(
@@ -111,6 +141,9 @@ def score(sc: Scenario, inc: dict, t_inject: float) -> dict:
         "tool_calls": len(by_kind.get("tool_call", [])),
         "t_detect_s": round(inc["opened_at"] - t_inject, 1),
         "t_resolve_s": round(inc["closed_at"] - inc["opened_at"], 1) if inc.get("closed_at") else None,
+        "t_resolve_agent_s": round(inc["closed_at"] - inc["opened_at"] - human_wait, 1)
+        if inc.get("closed_at")
+        else None,
         "a2a_round_trips": len(a2a),
         "a2a_ok": sum(1 for r in a2a if r.get("ok")),
         "a2a_errors": [r.get("error") for r in a2a if not r.get("ok")],
@@ -122,6 +155,11 @@ def score(sc: Scenario, inc: dict, t_inject: float) -> dict:
         if first_a2a
         else None,
         "analyst_tokens": analyst_tokens,
+        "approvals_requested": len(asked),
+        "approvals": {
+            d: sum(1 for e in decided if e["data"]["decision"] == d) for d in ("approve", "modify", "deny")
+        },
+        "human_wait_s": round(human_wait, 1),
         "rag_skipped": bool(by_kind.get("rag_skipped")),
         "rag_rounds": len(retrievals),
         "rag_rounds_first_cycle": sum(1 for r in retrievals if r.get("cycle") == 1),

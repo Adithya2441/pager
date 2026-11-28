@@ -167,11 +167,12 @@ class ControlPlane:
     def alerts(self, active: bool = True) -> list[dict]:
         return _get("/alerts", active=str(active).lower()).get("alerts", [])
 
-    def execute(self, action: dict, actor: str, reason: str) -> dict:
+    def execute(self, action: dict, actor: str, reason: str, token: str = "") -> dict:
+        """The approval token comes from the dashboard; this client only carries it."""
         body = {**{k: v for k, v in action.items() if v is not None}, "actor": actor, "reason": reason[:500]}
         try:
             with httpx.Client(base_url=self.base_url, timeout=120.0) as c:
-                r = c.post("/actions", json=body)
+                r = c.post("/actions", json=body, headers={"x-approval-token": token})
         except httpx.HTTPError as exc:
             return {"status": 503, "detail": f"control plane unreachable: {type(exc).__name__}"}
         return {

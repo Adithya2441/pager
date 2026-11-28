@@ -1,7 +1,9 @@
 """Control plane API.
 
 Read API (/services, /logs, /metrics, /deploys, /db, /alerts) is what the agents' tools call.
-Write API (/actions/*) is scoped by scope.check() and, from P5 on, requires an approval token.
+Write API (POST /actions) requires an approval token minted by the dashboard for that exact action
+(guardrail G3, control_plane/approvals.py), then scope.check(). Without APPROVAL_HMAC_KEY it fails
+closed. The admin token is also accepted there, as an audited break-glass path for chaos tooling.
 Admin API (/admin/*) is for chaos.py and resets only; it requires CHAOS_TOKEN, which agents never get.
 """
 
@@ -21,8 +23,8 @@ import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from pydantic import BaseModel, Field
 
+from control_plane import approvals, scope
 from control_plane import monitor as mon
-from control_plane import scope
 from control_plane.docker_ops import DockerOps
 from control_plane.specs import APP_SERVICES, SERVICES
 from control_plane.state import Revision, Store
@@ -93,9 +95,13 @@ def apply_revision(svc, new: Revision, cur: Revision | None, supersedes_after: i
     return f"rev {new.rev} ({new.version}) applied to {', '.join(names)}"
 
 
-def require_admin(x_chaos_token: str = Header(default="")) -> None:
+def is_admin(x_chaos_token: str) -> bool:
     expected = os.environ.get("CHAOS_TOKEN", "")
-    if not expected or not hmac.compare_digest(x_chaos_token, expected):
+    return bool(expected) and hmac.compare_digest(x_chaos_token, expected)
+
+
+def require_admin(x_chaos_token: str = Header(default="")) -> None:
+    if not is_admin(x_chaos_token):
         raise HTTPException(403, "admin token required")
 
 
@@ -209,7 +215,13 @@ def actions_log(limit: int = Query(50, ge=1, le=200)):
     return {"actions": Ctx.store.actions(limit)}
 
 
-# --- write API (agent actions; approval token enforced from P5) -------------------------------
+@app.get("/approvals/log")
+def approvals_log(limit: int = Query(50, ge=1, le=200)):
+    """Who approved what, when, and how it went (the token itself is never stored or returned)."""
+    return {"approvals": Ctx.store.approvals(limit)}
+
+
+# --- write API (agent actions; approval token required) ---------------------------------------
 
 
 class ActionRequest(BaseModel):
@@ -223,22 +235,66 @@ class ActionRequest(BaseModel):
     reason: str = Field("", max_length=500)
 
 
+def _authorize(params: dict, token: str, admin_token: str) -> dict | None:
+    """Claims of a valid approval token, None for the admin break-glass path, else 403."""
+    if is_admin(admin_token):
+        return None
+    key = approvals.key_from_env()
+    if key is None:
+        raise HTTPException(403, "approvals are not configured (APPROVAL_HMAC_KEY); refusing all actions")
+    try:  # expiry is checked under the lock, after the replay lookup (see act)
+        return approvals.verify(token, key=key, action=params, check_expiry=False)
+    except approvals.ApprovalError as exc:
+        raise HTTPException(403, str(exc)) from None
+
+
 @app.post("/actions")
-def act(req: ActionRequest):
+def act(
+    req: ActionRequest,
+    x_approval_token: str = Header(default=""),
+    x_chaos_token: str = Header(default=""),
+):
     params = req.model_dump(exclude={"actor", "reason"}, exclude_none=True)
+    try:
+        claims = _authorize(params, x_approval_token, x_chaos_token)
+    except HTTPException as exc:
+        Ctx.store.log_action(req.actor, req.action, req.service, params, "unauthorized", exc.detail)
+        raise
+    actor = f"{req.actor} (approved by {claims['by']})" if claims else f"{req.actor} (admin)"
     try:
         svc = scope.check(req.action, req.service, key=req.key, value=req.value, replicas=req.replicas)
     except scope.ScopeError as exc:
-        Ctx.store.log_action(req.actor, req.action, req.service, params, "rejected", str(exc))
+        Ctx.store.log_action(actor, req.action, req.service, params, "rejected", str(exc))
         raise HTTPException(403, str(exc)) from None
     with MUTATE:
+        if claims:
+            prior = Ctx.store.approval_use(claims["n"])
+            if prior is not None:  # same token again (e.g. a resumed Commander): never act twice
+                if prior["status"] is None:
+                    raise HTTPException(409, "approval already in use; its outcome is unknown")
+                if prior["status"] >= 400:
+                    raise HTTPException(prior["status"], (prior["result"] or {}).get("detail", "failed"))
+                return {**prior["result"], "replayed": True}
+            if approvals.expired(claims):
+                Ctx.store.log_action(actor, req.action, req.service, params, "unauthorized", "token expired")
+                raise HTTPException(403, "approval token expired")
+            Ctx.store.claim_approval(claims)
         try:
             detail = _execute(svc, req)
-        except (ValueError, RuntimeError, docker.errors.DockerException) as exc:
-            Ctx.store.log_action(req.actor, req.action, req.service, params, "failed", str(exc))
-            raise HTTPException(409 if isinstance(exc, ValueError) else 502, str(exc)) from None
-    Ctx.store.log_action(req.actor, req.action, req.service, params, "ok", detail)
-    return {"ok": True, "action": req.action, "service": req.service, "detail": detail}
+        except Exception as exc:  # any failure is recorded, so a retry never sees "outcome unknown"
+            known = isinstance(exc, ValueError | RuntimeError | docker.errors.DockerException)
+            status = (409 if isinstance(exc, ValueError) else 502) if known else 500
+            Ctx.store.log_action(actor, req.action, req.service, params, "failed", str(exc))
+            if claims:
+                Ctx.store.finish_approval(claims["n"], status, {"detail": str(exc)[:500]})
+            if not known:
+                raise
+            raise HTTPException(status, str(exc)) from None
+    result = {"ok": True, "action": req.action, "service": req.service, "detail": detail}
+    Ctx.store.log_action(actor, req.action, req.service, params, "ok", detail)
+    if claims:
+        Ctx.store.finish_approval(claims["n"], 200, result)
+    return result
 
 
 def _execute(svc, req: ActionRequest) -> str:

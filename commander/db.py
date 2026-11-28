@@ -95,6 +95,11 @@ def open_incident() -> dict | None:
         ).fetchone()
 
 
+def open_incidents() -> list[dict]:
+    with pool().connection() as conn:
+        return conn.execute("select * from incidents where status = 'open' order by opened_at").fetchall()
+
+
 def close_incident(incident_id: str, status: str, **fields) -> None:
     allowed = {"root_cause", "culprit", "summary", "postmortem"}
     sets = ", ".join(f"{k} = %s" for k in fields if k in allowed)
@@ -106,14 +111,15 @@ def close_incident(incident_id: str, status: str, **fields) -> None:
         )
 
 
-def get_incident(incident_id: str) -> dict | None:
+def get_incident(incident_id: str, after_id: int = 0) -> dict | None:
     with pool().connection() as conn:
         inc = conn.execute("select * from incidents where id = %s", (incident_id,)).fetchone()
         if inc is None:
             return None
         inc["events"] = conn.execute(
-            "select ts, node, kind, data from incident_events where incident_id = %s order by id",
-            (incident_id,),
+            "select id, ts, node, kind, data from incident_events where incident_id = %s and id > %s "
+            "order by id",
+            (incident_id, after_id),
         ).fetchall()
         inc["llm"] = conn.execute(
             "select count(*) as calls, coalesce(sum(input_tokens), 0) as input_tokens, "
