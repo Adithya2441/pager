@@ -19,6 +19,15 @@ PROVIDERS: tuple[Provider, ...] = ("openai", "ollama", "nim", "gemini")
 
 NIM_BASE_URL = "https://integrate.api.nvidia.com/v1"
 
+# Every model call is bounded: a provider that hangs, or a local model that never stops generating,
+# fails that call (and the incident closes as failed) instead of wedging the Commander for every
+# later alert. Found in P6: one qwen3 call ran for 29 minutes.
+LLM_TIMEOUT_S = float(os.environ.get("LLM_TIMEOUT_S", "300"))
+# Ollama's default context window is 4096 tokens and it truncates longer prompts silently. Pager's
+# largest prompts are ~11.5k tokens (hypothesize, the Analyst), so 16384 leaves room for the answer.
+OLLAMA_NUM_CTX = int(os.environ.get("OLLAMA_NUM_CTX", "16384"))
+OLLAMA_NUM_PREDICT = int(os.environ.get("OLLAMA_NUM_PREDICT", "4096"))  # hard cap on one answer
+
 
 @dataclass(frozen=True)
 class LLMConfig:
@@ -58,7 +67,15 @@ def langchain_chat_model(agent: str | None = None, temperature: float | None = N
         from langchain_ollama import ChatOllama
 
         # reasoning=False keeps qwen3 <think> text out of answers and A2A artifacts.
-        return ChatOllama(model=cfg.model, base_url=cfg.base_url, reasoning=False, **extra)
+        return ChatOllama(
+            model=cfg.model,
+            base_url=cfg.base_url,
+            reasoning=False,
+            num_ctx=OLLAMA_NUM_CTX,
+            num_predict=OLLAMA_NUM_PREDICT,
+            client_kwargs={"timeout": LLM_TIMEOUT_S},
+            **extra,
+        )
 
     from langchain_openai import ChatOpenAI
 
@@ -66,7 +83,9 @@ def langchain_chat_model(agent: str | None = None, temperature: float | None = N
     if cfg.provider == "gemini":
         # Gemini's OpenAI-compatible endpoint keeps one client code path.
         base = "https://generativelanguage.googleapis.com/v1beta/openai/"
-    return ChatOpenAI(model=cfg.model, base_url=base, api_key=_key(cfg), **extra)
+    return ChatOpenAI(
+        model=cfg.model, base_url=base, api_key=_key(cfg), timeout=LLM_TIMEOUT_S, max_retries=2, **extra
+    )
 
 
 def adk_model(agent: str | None = "analyst"):
@@ -78,12 +97,19 @@ def adk_model(agent: str | None = "analyst"):
 
     from google.adk.models.lite_llm import LiteLlm
 
+    bounded = {"timeout": LLM_TIMEOUT_S}
     if cfg.provider == "openai":
-        return LiteLlm(model=f"openai/{cfg.model}", api_key=_key(cfg))
+        return LiteLlm(model=f"openai/{cfg.model}", api_key=_key(cfg), **bounded)
     if cfg.provider == "ollama":
-        # ollama_chat/ supports tool calling; plain ollama/ does not.
-        return LiteLlm(model=f"ollama_chat/{cfg.model}", api_base=cfg.base_url)
-    return LiteLlm(model=f"openai/{cfg.model}", api_base=cfg.base_url, api_key=_key(cfg))
+        # ollama_chat/ supports tool calling; plain ollama/ does not. num_ctx/num_predict as above.
+        return LiteLlm(
+            model=f"ollama_chat/{cfg.model}",
+            api_base=cfg.base_url,
+            num_ctx=OLLAMA_NUM_CTX,
+            num_predict=OLLAMA_NUM_PREDICT,
+            **bounded,
+        )
+    return LiteLlm(model=f"openai/{cfg.model}", api_base=cfg.base_url, api_key=_key(cfg), **bounded)
 
 
 def _need(name: str) -> str:
