@@ -15,6 +15,7 @@ import uuid
 
 import httpx
 from a2a.client import ClientConfig, create_client
+from a2a.client.card_resolver import parse_agent_card
 from a2a.helpers import get_artifact_text, new_text_message
 from a2a.types import Role, SendMessageRequest
 from google.protobuf.json_format import MessageToDict
@@ -72,15 +73,19 @@ async def _ask(question: str, *, incident_id: str, cycle: int, base_url: str) ->
     }
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(TIMEOUT_S)) as http:
-            card = (await http.get(f"{base_url}/.well-known/agent-card.json")).json()
+            # One fetch: the card that is verified is the very object the client is built from. Letting
+            # create_client resolve the URL again would fetch a second card that nobody checked.
+            data = (await http.get(f"{base_url}/.well-known/agent-card.json")).json()
+            card = parse_agent_card(data)
+            view = MessageToDict(card)  # what the client will use, legacy fields already mapped
             if config.on("G6"):
-                verify_card(card, base_url)
+                verify_card(view, base_url)
             record["card"] = {
-                "name": card.get("name"),
-                "version": card.get("version"),
-                "skills": [s.get("id") for s in card.get("skills", [])],
+                "name": view.get("name"),
+                "version": view.get("version"),
+                "skills": [s.get("id") for s in view.get("skills", [])],
             }
-            client = await create_client(base_url, client_config=ClientConfig(httpx_client=http))
+            client = await create_client(card, client_config=ClientConfig(httpx_client=http))
             msg = new_text_message(question, role=Role.ROLE_USER)
             msg.message_id = str(uuid.uuid4())
             meta = {"incident_id": incident_id, "cycle": cycle, "from": "pager_commander"}

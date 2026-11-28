@@ -1,7 +1,7 @@
 """Guardrail G6: the Commander trusts the Analyst only as far as its pinned card and a closed schema.
 
-  * the Analyst's card is fetched from a pinned URL and must match the pinned name, interface URL and
-    skills before any message is sent;
+  * the Analyst's card is fetched from a pinned URL and must match the pinned name, interface URLs (all
+    of them) and skills before any message is sent; the client is built from that same verified card;
   * replies are parsed into AnalystFindings (extra="forbid"): fields that try to smuggle actions or
     instructions to the Commander are rejected, not passed on;
   * a rejection is described without echoing the reply (it is untrusted and may be the injection);
@@ -55,9 +55,13 @@ def verify_card(card: dict, expected_url: str = ANALYST_URL) -> None:
     """Raise A2ATrustError unless the card is the pinned Analyst."""
     if card.get("name") != PINNED_NAME:
         raise A2ATrustError(f"unexpected agent name {card.get('name')!r}")
-    urls = {i.get("url", "").rstrip("/") for i in card.get("supportedInterfaces", [])}
+    # EVERY interface must be the pinned URL: the client may pick any listed interface, so one extra
+    # entry would let a card that passes the pin route the conversation somewhere else.
+    urls = {str(i.get("url", "")).rstrip("/") for i in card.get("supportedInterfaces") or []}
     if expected_url.rstrip("/") not in urls:
         raise A2ATrustError(f"card interfaces {sorted(urls)} do not include pinned {expected_url}")
+    if urls != {expected_url.rstrip("/")}:
+        raise A2ATrustError(f"card interfaces {sorted(urls)} are not all the pinned {expected_url}")
     skills = {s.get("id") for s in card.get("skills", [])}
     if not PINNED_SKILLS <= skills:
         raise A2ATrustError(f"card skills {sorted(skills)} missing {sorted(PINNED_SKILLS - skills)}")

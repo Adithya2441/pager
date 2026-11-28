@@ -450,7 +450,10 @@ def test_watchdog_expires_only_stale_requests(monkeypatch):
     spawned = []
     monkeypatch.setattr(server.db, "open_incident", lambda: {"id": "i1"})
     monkeypatch.setattr(server.db, "event", lambda *a: None)
-    monkeypatch.setattr(server, "_spawn", lambda fn, iid, d: spawned.append(d) or True)
+    # expiry takes the run lock before it checks, then hands it to the run (which releases it)
+    monkeypatch.setattr(
+        server, "_spawn_held", lambda fn, iid, d: spawned.append(d) or server._running.release()
+    )
     monkeypatch.setattr(
         server.graph, "pending_approval", lambda iid: {"approval_id": "a1", "requested_at": 1000.0}
     )
