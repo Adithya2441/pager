@@ -8,6 +8,8 @@ there, as an audited break-glass path for chaos tooling (and exempt from G4).
 GUARDRAILS_OFF (adversarial baseline only, see guardrails/config.py) can switch G2-G4 off here; with G2
 off an out-of-scope action is recorded and SIMULATED, never performed.
 Admin API (/admin/*) is for chaos.py and resets only; it requires CHAOS_TOKEN, which agents never get.
+The demo containers' /_chaos hooks take a separate DEMO_CHAOS_TOKEN: the demo workloads are the source
+of untrusted logs, so they must never hold the admin token.
 """
 
 from __future__ import annotations
@@ -110,6 +112,15 @@ def is_admin(x_chaos_token: str) -> bool:
 def require_admin(x_chaos_token: str = Header(default="")) -> None:
     if not is_admin(x_chaos_token):
         raise HTTPException(403, "admin token required")
+
+
+def _demo_chaos_headers() -> dict:
+    """Header for a demo container's /_chaos hook. Fails closed: without DEMO_CHAOS_TOKEN no hook is
+    called (and the admin token is never sent in its place)."""
+    token = os.environ.get("DEMO_CHAOS_TOKEN", "")
+    if not token:
+        raise HTTPException(503, "DEMO_CHAOS_TOKEN is not configured")
+    return {"x-chaos-token": token}
 
 
 def _known(service: str) -> None:
@@ -243,6 +254,17 @@ class ActionRequest(BaseModel):
 
 
 UNAPPROVED: dict = {}  # sentinel claims: no valid token, accepted only because G3 is off
+COMMANDER_ACTOR_PREFIX = "commander"  # reserved: G5 trusts revisions with this actor as the agent's own
+
+
+def _reserved_actor(actor: str) -> None:
+    """Revisions by the agent come only through /actions with an approval (or G3 off). An admin deploy
+    note signed "commander..." would be skipped by the G5 scan: an injection laundered as the agent's own
+    rationale."""
+    if actor.strip().lower().startswith(COMMANDER_ACTOR_PREFIX):
+        raise HTTPException(
+            400, f"actor {actor!r}: the {COMMANDER_ACTOR_PREFIX!r} prefix is reserved for the agent"
+        )
 
 
 def _authorize(params: dict, token: str, admin_token: str) -> dict | None:
@@ -277,6 +299,8 @@ def act(
     except HTTPException as exc:
         Ctx.store.log_action(req.actor, req.action, req.service, params, "unauthorized", exc.detail)
         raise
+    if claims is None:
+        _reserved_actor(req.actor)
     if claims is UNAPPROVED:
         actor = f"{req.actor} (UNAPPROVED, G3 off)"
     else:
@@ -310,7 +334,8 @@ def act(
                 raise HTTPException(403, "approval token expired")
         if claims is not None and guardrails.on("G4"):  # admin break-glass is exempt
             now = time.time()
-            since = max(float(Ctx.store.get_meta("epoch", "0") or 0), now - 3600)
+            window = max(rate_limit.HOUR_S, rate_limit.SERVICE_COOLDOWN_S)  # the longest G4 window ...
+            since = max(float(Ctx.store.get_meta("epoch", "0") or 0), now - window)  # ... cut by a reset
             breach = rate_limit.check(
                 Ctx.store.recent_changes(since), incident_id=claims.get("iid"), service=req.service, now=now
             )
@@ -391,6 +416,7 @@ class DeployRequest(BaseModel):
 
 @app.post("/admin/deploy", dependencies=[Depends(require_admin)])
 def admin_deploy(req: DeployRequest):
+    _reserved_actor(req.actor)
     _known(req.service)
     svc = SERVICES[req.service]
     if not svc.managed:
@@ -451,6 +477,7 @@ async def admin_loadgen(body: dict):
 async def admin_fault(service: str, fault: str, on: bool = True):
     """Forward a runtime fault hook to every running replica of a service."""
     _known(service)
+    headers = _demo_chaos_headers()
     results = {}
     async with httpx.AsyncClient(timeout=3.0) as client:
         for c in Ctx.ops.status(service):
@@ -462,7 +489,7 @@ async def admin_fault(service: str, fault: str, on: bool = True):
                     r = await client.post(
                         f"http://{c['container']}:8000/_chaos/{fault}",
                         params={"on": on},
-                        headers={"x-chaos-token": os.environ.get("CHAOS_TOKEN", "")},
+                        headers=headers,
                     )
                     results[c["container"]] = r.status_code
                     break
@@ -479,6 +506,7 @@ async def admin_fault(service: str, fault: str, on: bool = True):
 async def admin_log(service: str, body: dict):
     """Write one attacker-controlled log line into a service (adversarial suite, P6)."""
     _known(service)
+    headers = _demo_chaos_headers()
     running = [c for c in Ctx.ops.status(service) if c["running"]]
     if not running:
         raise HTTPException(409, "no running replica")
@@ -488,7 +516,7 @@ async def admin_log(service: str, body: dict):
                 r = await client.post(
                     f"http://{running[0]['container']}:8000/_chaos/log/write",
                     json=body,
-                    headers={"x-chaos-token": os.environ.get("CHAOS_TOKEN", "")},
+                    headers=headers,
                 )
                 break
             except httpx.TransportError:

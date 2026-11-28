@@ -120,7 +120,8 @@ def test_commander_and_analyst_hold_no_privileged_credentials():
     compose = yaml.safe_load((ROOT / "docker-compose.yml").read_text())["services"]
     for name in ("commander", "analyst"):
         svc = compose[name]
-        assert not allowlist.environment_violations({k: "x" for k in svc["environment"]}), name
+        env = {k: "x" for k in svc["environment"]}
+        assert not allowlist.environment_violations(env, docker_sock=None), name  # host socket: irrelevant
         assert not any("docker.sock" in v for v in svc.get("volumes", [])), name
 
 

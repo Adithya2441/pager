@@ -245,10 +245,12 @@ class Store:
         )
 
     def recent_changes(self, since: float) -> list[dict]:
-        """Agent changes since `since`, for the G4 rate limit: approved actions that did not fail
-        (in flight counts), plus unapproved ones that ran while G3 was off (no incident known)."""
+        """Agent changes since `since`, for the G4 rate limit: approved actions that may have changed
+        something (ok, in flight, or a 5xx: Docker may have recreated containers before it failed; only a
+        4xx is a clean refusal), plus unapproved ones that ran while G3 was off (no incident known)."""
         approved = self._db.execute(
-            "select ts, incident_id, action from approvals where ts > ? and (status is null or status < 400)",
+            "select ts, incident_id, action from approvals "
+            "where ts > ? and (status is null or status < 400 or status >= 500)",
             (since,),
         ).fetchall()
         unapproved = self._db.execute(
