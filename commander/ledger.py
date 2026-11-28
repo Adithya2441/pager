@@ -33,10 +33,16 @@ def repeat_reason(
                 f"action {signature} was already tried in cycle {e['cycle']} and did not fix it: "
                 f"{e['evidence']}"
             )
-        if e["rejected_part"] == "hypothesis" and (e["root_cause"], e["culprit"]) == (root_cause, culprit):
-            return (
-                f"hypothesis {root_cause} on {culprit} was disproven in cycle {e['cycle']}: {e['evidence']}"
-            )
+    return disproven(ledger, root_cause, culprit)
+
+
+def disproven(ledger: list[LedgerEntry], root_cause: str, culprit: str | None) -> str | None:
+    """Why this diagnosis was already disproven in this incident, or None."""
+    for e in ledger:
+        if e["outcome"] == "rejected" and e["rejected_part"] == "hypothesis":
+            if (e["root_cause"], e["culprit"]) == (root_cause, culprit):
+                what = f"hypothesis {root_cause} on {culprit}"
+                return f"{what} was disproven in cycle {e['cycle']}: {e['evidence']}"
     return None
 
 
