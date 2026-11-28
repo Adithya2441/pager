@@ -58,7 +58,9 @@ class ProposedAction(BaseModel):
     """The single remediation step to take next, or no action."""
 
     action: Literal["restart", "rollback", "scale", "set_config", "none"]
-    service: ServiceName | None = None
+    service: ServiceName | None = Field(
+        default=None, description="The service the action applies to. Required for every action except none."
+    )
     key: str | None = Field(default=None, description="set_config only: the config key.")
     value: str | None = Field(default=None, description="set_config only: the new value.")
     replicas: int | None = Field(default=None, description="scale only: target replica count.")

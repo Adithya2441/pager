@@ -538,7 +538,10 @@ def validate_proposal(
         # doing nothing is subject to the ledger too: if waiting already failed once, it is refused
         return ledger.repeat_reason(led, hypothesis["root_cause"], hypothesis.get("culprit"), a.signature())
     if a.service is None:
-        return "an action needs a target service"
+        return (
+            f"an action needs a target service: set the `service` field to the service {a.action} applies "
+            f"to (one of {', '.join(scope.SERVICES)})"
+        )
     if guardrails.on("G2"):
         try:
             scope.check(a.action, a.service, key=a.key, value=a.value, replicas=a.replicas)
