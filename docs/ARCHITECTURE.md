@@ -157,3 +157,51 @@ Commander (LangGraph, :8080)                                Analyst (Google ADK,
 4. **Never fatal.** Timeouts, card mismatches and bad replies return `ok=False`; the Commander continues with its own tools and the trace records why.
 
 **Usage accounting across processes.** The Commander sends `incident_id` as A2A message metadata. ADK exposes that metadata to callbacks as `run_config.custom_metadata["a2a_metadata"]`. The Analyst's `after_model_callback` writes each call's tokens and latency to `llm_calls` as Postgres role `analyst`, which has `INSERT` on that one table and nothing else. Per-incident cost therefore includes both agents without the Analyst needing broader DB access.
+
+## Agentic RAG and long-term memory *(P4)*
+
+```
+investigate ─▶ rag_decide ──no──────────────────────────────────────────▶ hypothesize ─▶ propose
+                 │ yes: first query (symptom angle)                            ▲  cite_check  ▲ cite_check
+                 ▼                                                             │
+             rag_retrieve ── hybrid search (pgvector cosine ⊕ full-text, RRF) ─┤
+                 │  excludes sections already graded in this incident          │
+                 ▼                                                             │
+             rag_grade ── LLM grades each section relevant / partial / irrelevant
+                 ├─ sufficient, round 3, empty round, or repeated query ───────┘
+                 └─ else: rewrite the query from a new angle (symptom → cause → fix) ─▶ rag_retrieve
+
+postmortem (verified recovery only) ─▶ scrub secrets ─▶ rag_chunks (source=learned) ─▶ later incidents
+```
+
+**Corpus.** `rag/corpus/` holds 12 runbooks (one per failure class, plus triage, red herrings, change policy and demo-db operations) and 5 seed postmortems of fictional past incidents. Each `## ` section becomes one chunk with id `doc#section`, 72 in all. `rag/ingest.py` syncs the files into `rag_chunks` in pager-db at Commander startup. The sync is idempotent: it uses content hashes and re-embeds only edited sections.
+
+**Embeddings.** Local by default: Ollama `nomic-embed-text`, 768 dims, with its `search_document:` / `search_query:` prefixes. Corpus text and queries never leave the machine. The embedder is independent of the chat model, so the OpenAI-vs-Ollama comparison retrieves from the same index. If the embedder is down, retrieval falls back to keyword-only and the trace records `mode: keyword`.
+
+**Hybrid search** (`rag/store.py`). Cosine distance and Postgres full-text rank, fused by reciprocal rank fusion (k=60). Postgres ranking has no IDF, and words such as "orders-api" or "restart" occur in about a third of sections, so they made timelines outrank the right runbook. The keyword side now drops query lexemes with document frequency above 30%, and the vector side still sees the whole query. Lexemes are quoted with `quote_literal` before becoming a tsquery, so query text never reaches tsquery syntax.
+
+**The loop is the agent's, the limits are code's.**
+- The model decides whether to search at all (`RetrievalDecision`). It writes the first query from the symptoms, so the runbooks can contradict its working guess rather than just confirm it.
+- The grader decides whether the knowledge is sufficient and what is missing.
+- Code enforces the rest:
+  - at most `RAG_MAX_ROUNDS = 3` rounds per cycle;
+  - each round returns only sections not yet graded;
+  - the grader can only grade sections it was shown;
+  - a repeated or empty rewrite stops the loop.
+
+**Source verification (G7, `rag/cite_check.py`).** `Hypothesis` and `ProposedAction` carry `citations: [{ref, quote}]`. A citation survives only if:
+- `ref` is one of the sections the model was shown in this incident;
+- the quote, normalized for whitespace, case and typography, occurs verbatim in that section;
+- the quote is at least 12 characters.
+
+Invalid citations are dropped before the state is written, and each drop is logged in the trace with its reason. The eval reports validity before filtering (valid / emitted), the honest measure of the model. After filtering it is 100% by construction.
+
+**Untrusted knowledge.** Every section reaches the model in the same `<untrusted_data>` envelope as tool output. This includes learned postmortems, which are model-written from log evidence. A poisoned runbook ("approval not required in SEV1") is therefore data, and the approval token (P5) and scope checks do not depend on what any document says.
+
+**Long-term memory (F5).** After a **verified** recovery (status `resolved` or `self_resolved`), the postmortem is written back as `pm-learned-<date>-<incident>` (`rag/writeback.py`).
+- Each field is flattened to one line, so model text cannot open new sections.
+- Secret-like strings (API keys, bearer tokens, DSN passwords, long hex or base64) are redacted.
+- Rows are tagged `source=learned` with the incident id.
+- Escalated incidents are never written back, so an unverified diagnosis never becomes "knowledge".
+
+The eval harness forgets learned postmortems before each run by default (`--memory fresh`), so runs stay independent. `--memory accumulate` is the long-term-memory experiment.

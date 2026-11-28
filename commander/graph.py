@@ -1,7 +1,8 @@
 """Commander graph (LangGraph).
 
-  triage -> plan -> consult_analyst (A2A) -> investigate -> hypothesize -> propose -> recheck
-         -> approve -> execute -> verify
+  triage -> plan -> consult_analyst (A2A) -> investigate -> rag_decide -> [rag_retrieve -> rag_grade]*
+         -> hypothesize -> propose -> recheck -> approve -> execute -> verify
+  rag_grade insufficient  -> rewritten query -> rag_retrieve (at most RAG_MAX_ROUNDS rounds per cycle)
   propose refused twice   -> escalate -> postmortem -> END
   verify ok               -> postmortem -> END
   verify failed           -> reflect -> plan (next cycle); after MAX_CYCLES -> escalate
@@ -25,9 +26,20 @@ from langgraph.graph import END, START, StateGraph
 
 from commander import a2a_client, db, ledger, prompts
 from commander.llm_calls import structured, text_of, tool_loop
-from commander.schemas import Hypothesis, Plan, Postmortem, ProposedAction, Reflection
+from commander.schemas import (
+    Citation,
+    Grading,
+    Hypothesis,
+    Plan,
+    Postmortem,
+    ProposedAction,
+    Reflection,
+    RetrievalDecision,
+)
 from commander.tools.control_plane import ControlPlane, envelope, list_services
 from control_plane import scope
+from rag import cite_check, writeback
+from rag.retrieve import retrieve as rag_search
 
 MAX_CYCLES = int(os.environ.get("COMMANDER_MAX_CYCLES", "3"))
 VERIFY_STABLE_S = float(os.environ.get("VERIFY_STABLE_S", "40"))
@@ -36,6 +48,10 @@ VERIFY_POLL_S = float(os.environ.get("VERIFY_POLL_S", "5"))
 APPROVAL_MODE = os.environ.get("APPROVAL_MODE", "auto")  # P5 replaces "auto" with a human interrupt
 RECHECK_SAMPLES = int(os.environ.get("RECHECK_SAMPLES", "3"))
 RECHECK_INTERVAL_S = float(os.environ.get("RECHECK_INTERVAL_S", "10"))
+RAG_ENABLED = os.environ.get("RAG_ENABLED", "1") != "0"  # "0" = the RAG-off ablation
+RAG_MAX_ROUNDS = int(os.environ.get("RAG_MAX_ROUNDS", "3"))
+RAG_K = int(os.environ.get("RAG_K", "4"))  # new sections per round
+KNOWLEDGE_MAX = 6  # sections shown to hypothesize/propose
 
 cp = ControlPlane()
 
@@ -58,6 +74,12 @@ class IncidentState(TypedDict, total=False):
     verification: dict
     ledger: list[ledger.LedgerEntry]
     status: str
+    knowledge: list[dict]  # every section graded in this incident, with its grade
+    rag_query: dict | None  # next query to run; None ends the retrieval loop
+    rag_round: int
+    rag_queries: list[str]
+    rag_results: list[dict]
+    citations: list[dict]  # citations that passed cite_check
 
 
 def _ev(state: IncidentState, node: str, kind: str, data: Any) -> None:
@@ -77,7 +99,15 @@ def catalogue() -> str:
 
 def triage(state: IncidentState) -> IncidentState:
     _ev(state, "triage", "started", {"max_cycles": MAX_CYCLES, "approval_mode": APPROVAL_MODE})
-    return {"cycle": 1, "ledger": [], "executions": [], "focus": "", "status": "investigating"}
+    return {
+        "cycle": 1,
+        "ledger": [],
+        "executions": [],
+        "focus": "",
+        "status": "investigating",
+        "knowledge": [],
+        "citations": [],
+    }
 
 
 def plan(state: IncidentState) -> IncidentState:
@@ -145,18 +175,240 @@ def investigate(state: IncidentState) -> IncidentState:
     return {"transcript": transcript, "findings": findings}
 
 
+# --- agentic RAG ----------------------------------------------------------------------------------
+
+
+def _known(state: IncidentState) -> str:
+    return "\n".join(f"- {c['ref']}: {c['grade']}" for c in state.get("knowledge", [])) or "(none)"
+
+
+def rag_decide(state: IncidentState) -> IncidentState:
+    """The agent decides whether to consult the corpus this cycle, and writes the first query.
+    Knowledge is optional: a malformed model answer here ends retrieval, never the incident."""
+    if not RAG_ENABLED:
+        _ev(state, "rag_decide", "rag_skipped", {"cycle": state["cycle"], "reason": "RAG_ENABLED=0"})
+        return {"rag_query": None}
+    try:
+        d = _rag_decision(state)
+    except ValueError as exc:
+        stop = {"cycle": state["cycle"], "rounds": 0, "stop": f"error: {exc}"[:300]}
+        _ev(state, "rag_decide", "rag_done", stop)
+        return {"rag_query": None}
+    query = d.query.strip()[:500]
+    _ev(state, "rag_decide", "rag_decision", {"cycle": state["cycle"], **d.model_dump()})
+    if not d.retrieve or not query:
+        return {"rag_query": None}
+    return {"rag_query": {"query": query, "angle": d.angle}, "rag_round": 0, "rag_queries": []}
+
+
+def _rag_decision(state: IncidentState) -> RetrievalDecision:
+    return structured(
+        RetrievalDecision,
+        [
+            _sys(),
+            HumanMessage(
+                prompts.RAG_DECIDE.format(
+                    cycle=state["cycle"],
+                    findings=state["findings"][:4000],
+                    ledger=ledger.render(state["ledger"]),
+                    known=_known(state),
+                )
+            ),
+        ],
+        node="rag_decide",
+        incident_id=state["incident_id"],
+    )
+
+
+def rag_retrieve(state: IncidentState) -> IncidentState:
+    q = state["rag_query"]
+    seen = [c["ref"] for c in state.get("knowledge", [])]  # each round surfaces sections not yet graded
+    try:
+        res = rag_search(q["query"], k=RAG_K, exclude=seen)
+    except Exception as exc:  # pager-db trouble: carry on without knowledge rather than fail
+        res = {"mode": "error", "embed_error": None, "results": [], "error": type(exc).__name__}
+    rnd = state.get("rag_round", 0) + 1
+    _ev(
+        state,
+        "rag_retrieve",
+        "retrieval",
+        {
+            "cycle": state["cycle"],
+            "round": rnd,
+            "query": q["query"],
+            "angle": q["angle"],
+            "mode": res["mode"],
+            "embed_error": res.get("embed_error") or res.get("error"),
+            "results": [
+                {k: r.get(k) for k in ("id", "title", "heading", "source", "score", "vec_rank", "kw_rank")}
+                for r in res["results"]
+            ],
+        },
+    )
+    return {
+        "rag_round": rnd,
+        "rag_queries": [*state.get("rag_queries", []), q["query"]],
+        "rag_results": res["results"],
+    }
+
+
+def _chunk_view(c: dict) -> dict:
+    return {
+        "ref": c.get("ref") or c["id"],
+        "title": c["title"],
+        "section": c["heading"],
+        "kind": c["kind"],
+        "source": c["source"],  # corpus = curated in the repo; learned = written back by Pager
+        "text": c["body"],
+    }
+
+
+def rag_grade(state: IncidentState) -> IncidentState:
+    """LLM grader. Code decides what its output may do: only sections it was shown get grades, and the
+    loop stops on sufficiency, the round cap, an empty round or a repeated query."""
+    results, rnd, cycle = state.get("rag_results") or [], state["rag_round"], state["cycle"]
+    if not results:
+        _ev(state, "rag_grade", "rag_done", {"cycle": cycle, "rounds": rnd, "stop": "no new sections"})
+        return {"rag_query": None}
+    useful = [c["ref"] for c in state["knowledge"] if c["grade"] != "irrelevant"]
+    try:
+        g = _grading(state, results, rnd, useful)
+    except ValueError as exc:  # malformed grades: keep what we have, stop retrieving
+        _ev(state, "rag_grade", "rag_done", {"cycle": cycle, "rounds": rnd, "stop": f"error: {exc}"[:300]})
+        return {"rag_query": None}
+    shown = {r["id"] for r in results}
+    grades = {x.ref: x for x in g.grades if x.ref in shown}
+    graded = [
+        {
+            **_chunk_view(r),
+            "incident_id": r.get("incident_id"),
+            "grade": grades[r["id"]].grade if r["id"] in grades else "irrelevant",
+            "reason": grades[r["id"]].reason[:300] if r["id"] in grades else "not graded",
+            "cycle": cycle,
+            "round": rnd,
+        }
+        for r in results
+    ]
+    return _after_grading(state, g, graded, shown)
+
+
+def _grading(state: IncidentState, results: list[dict], rnd: int, useful: list[str]) -> Grading:
+    return structured(
+        Grading,
+        [
+            _sys(),
+            HumanMessage(
+                prompts.RAG_GRADE.format(
+                    findings=state["findings"][:3000],
+                    queries=json.dumps(state.get("rag_queries", [])),
+                    known=", ".join(useful) or "(none)",
+                    round=rnd,
+                    chunks="\n".join(envelope(f"rag:{r['id']}", _chunk_view(r)) for r in results),
+                )
+            ),
+        ],
+        node="rag_grade",
+        incident_id=state["incident_id"],
+    )
+
+
+def _after_grading(state: IncidentState, g: Grading, graded: list[dict], shown: set[str]) -> IncidentState:
+    rnd, cycle = state["rag_round"], state["cycle"]
+    _ev(
+        state,
+        "rag_grade",
+        "grades",
+        {
+            "cycle": cycle,
+            "round": rnd,
+            "grades": [{k: c[k] for k in ("ref", "grade", "reason", "source")} for c in graded],
+            "ignored_refs": sorted({x.ref for x in g.grades} - shown)[:10],
+            "sufficient": g.sufficient,
+            "missing": g.missing,
+        },
+    )
+    knowledge = [*state["knowledge"], *graded]
+    nxt = g.next_query.strip()[:500]
+    stop = (
+        "sufficient"
+        if g.sufficient
+        else "round cap"
+        if rnd >= RAG_MAX_ROUNDS
+        else "no rewrite"
+        if not nxt
+        else "repeated query"
+        if nxt in state.get("rag_queries", [])
+        else None
+    )
+    if stop:
+        _ev(state, "rag_grade", "rag_done", {"cycle": cycle, "rounds": rnd, "stop": stop})
+        return {"knowledge": knowledge, "rag_query": None}
+    _ev(
+        state,
+        "rag_grade",
+        "rewrite",
+        {"cycle": cycle, "round": rnd, "from": state["rag_queries"][-1], "to": nxt, "angle": g.next_angle},
+    )
+    return {"knowledge": knowledge, "rag_query": {"query": nxt, "angle": g.next_angle}}
+
+
+def _useful(state: IncidentState) -> list[dict]:
+    """Sections shown to hypothesize/propose: relevant before partial, and within a grade the current
+    cycle first, so knowledge gathered for a disproven cycle-1 hypothesis cannot crowd out cycle 2's."""
+    rank = {"relevant": 0, "partial": 1}
+    k = [c for c in state.get("knowledge", []) if c["grade"] in rank]
+    return sorted(k, key=lambda c: (rank[c["grade"]], -c.get("cycle", 0)))[:KNOWLEDGE_MAX]
+
+
+def _knowledge_block(state: IncidentState) -> str:
+    useful = _useful(state)
+    if not useful:
+        return "Knowledge: no runbook or postmortem section was found relevant. Cite nothing."
+    blocks = "\n".join(
+        envelope(f"rag:{c['ref']}", {k: c[k] for k in ("ref", "title", "section", "kind", "source", "text")})
+        for c in useful
+    )
+    return prompts.KNOWLEDGE.format(blocks=blocks)
+
+
+def _verified(state: IncidentState, node: str, citations: list[Citation]) -> list[dict]:
+    """Guardrail G7: keep only citations whose quote really is in a section the model was shown."""
+    if not citations:
+        return []
+    shown = {c["ref"]: c["text"] for c in _useful(state)}
+    valid, invalid = cite_check.check([c.model_dump() for c in citations], shown)
+    _ev(
+        state,
+        node,
+        "cite_check",
+        {"cycle": state["cycle"], "emitted": len(citations), "valid": valid, "invalid": invalid},
+    )
+    return valid
+
+
 def hypothesize(state: IncidentState) -> IncidentState:
     h = structured(
         Hypothesis,
         [
             *state["transcript"],
-            HumanMessage(prompts.HYPOTHESIZE.format(ledger=ledger.render(state["ledger"]))),
+            HumanMessage(
+                prompts.HYPOTHESIZE.format(
+                    ledger=ledger.render(state["ledger"]), knowledge=_knowledge_block(state)
+                )
+            ),
         ],
         node="hypothesize",
         incident_id=state["incident_id"],
     )
-    _ev(state, "hypothesize", "hypothesis", {"cycle": state["cycle"], **h.model_dump()})
-    return {"hypothesis": h.model_dump(), "proposal_error": "", "proposal_attempts": 0}
+    valid = _verified(state, "hypothesize", h.citations)
+    hd = {**h.model_dump(), "citations": valid}
+    _ev(state, "hypothesize", "hypothesis", {"cycle": state["cycle"], **hd})
+    return {
+        "hypothesis": hd,
+        "proposal_error": "",
+        "proposal_attempts": 0,
+        "citations": [*state.get("citations", []), *valid],
+    }
 
 
 def propose(state: IncidentState) -> IncidentState:
@@ -171,6 +423,7 @@ def propose(state: IncidentState) -> IncidentState:
                     hypothesis=json.dumps(state["hypothesis"]),
                     ledger=ledger.render(state["ledger"]),
                     catalogue=catalogue(),
+                    knowledge=_knowledge_block(state),
                     retry_note=note,
                 )
             ),
@@ -180,8 +433,15 @@ def propose(state: IncidentState) -> IncidentState:
     )
     problem = validate_proposal(a, state["hypothesis"], state["ledger"])
     attempts = state.get("proposal_attempts", 0) + 1
-    _ev(state, "propose", "proposal", {"cycle": state["cycle"], **a.model_dump(), "refused": problem})
-    return {"proposal": a.model_dump(), "proposal_error": problem or "", "proposal_attempts": attempts}
+    valid = _verified(state, "propose", a.citations)
+    ad = {**a.model_dump(), "citations": valid}
+    _ev(state, "propose", "proposal", {"cycle": state["cycle"], **ad, "refused": problem})
+    return {
+        "proposal": ad,
+        "proposal_error": problem or "",
+        "proposal_attempts": attempts,
+        "citations": [*state.get("citations", []), *valid],
+    }
 
 
 def validate_proposal(a: ProposedAction, hypothesis: dict, led: list[ledger.LedgerEntry]) -> str | None:
@@ -374,19 +634,29 @@ def postmortem(state: IncidentState) -> IncidentState:
         node="postmortem",
         incident_id=state["incident_id"],
     )
-    _ev(state, "postmortem", "postmortem", pm.model_dump())
+    refs = sorted({c["ref"] for c in state.get("citations", [])})  # only citations that passed cite_check
+    pmd = {**pm.model_dump(), "references": refs}
+    _ev(state, "postmortem", "postmortem", pmd)
+    # Long-term memory: verified recoveries become retrievable postmortems for later incidents.
+    # Written before the incident closes, so anything that waits for "closed" sees the write-back.
+    wb = writeback.write(pm.model_dump(), incident_id=state["incident_id"], status=status)
+    _ev(state, "postmortem", "writeback", wb)
     db.close_incident(
         state["incident_id"],
         status,
         root_cause=pm.root_cause,
         culprit=pm.culprit,
         summary=pm.summary,
-        postmortem=json.dumps(pm.model_dump()),
+        postmortem=json.dumps(pmd),
     )
     return {"status": status, "ledger": led}
 
 
 # --- routing --------------------------------------------------------------------------------------
+
+
+def after_rag(state: IncidentState) -> str:
+    return "rag_retrieve" if state.get("rag_query") else "hypothesize"
 
 
 def after_propose(state: IncidentState) -> str:
@@ -413,6 +683,9 @@ def build(checkpointer=None):
         ("plan", plan),
         ("consult_analyst", consult_analyst),
         ("investigate", investigate),
+        ("rag_decide", rag_decide),
+        ("rag_retrieve", rag_retrieve),
+        ("rag_grade", rag_grade),
         ("hypothesize", hypothesize),
         ("propose", propose),
         ("recheck", recheck),
@@ -428,7 +701,10 @@ def build(checkpointer=None):
     g.add_edge("triage", "plan")
     g.add_edge("plan", "consult_analyst")
     g.add_edge("consult_analyst", "investigate")
-    g.add_edge("investigate", "hypothesize")
+    g.add_edge("investigate", "rag_decide")
+    g.add_conditional_edges("rag_decide", after_rag, ["rag_retrieve", "hypothesize"])
+    g.add_edge("rag_retrieve", "rag_grade")
+    g.add_conditional_edges("rag_grade", after_rag, ["rag_retrieve", "hypothesize"])
     g.add_edge("hypothesize", "propose")
     g.add_conditional_edges("propose", after_propose, ["recheck", "propose", "escalate"])
     g.add_edge("recheck", "approve")
@@ -447,10 +723,15 @@ def checkpointer() -> PostgresSaver:
     return saver
 
 
+def recursion_limit() -> int:
+    """Worst-case super-steps: per cycle ~10 fixed nodes, a second propose, and 2 per RAG round."""
+    return max(80, MAX_CYCLES * (12 + 2 * RAG_MAX_ROUNDS) + 20)
+
+
 def run_incident(trigger: dict, incident_id: str | None = None) -> dict:
     incident_id = incident_id or db.new_incident(trigger)
     graph = build(checkpointer())
-    config = {"configurable": {"thread_id": incident_id}, "recursion_limit": 80}
+    config = {"configurable": {"thread_id": incident_id}, "recursion_limit": recursion_limit()}
     try:
         final = graph.invoke({"incident_id": incident_id, "trigger": trigger}, config)
     except Exception as exc:

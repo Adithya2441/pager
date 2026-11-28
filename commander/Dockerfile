@@ -6,6 +6,7 @@ COPY pyproject.toml uv.lock .python-version ./
 RUN uv sync --locked --no-dev --no-install-project
 COPY common/ common/
 COPY commander/ commander/
+COPY rag/ rag/
 COPY control_plane/__init__.py control_plane/scope.py control_plane/specs.py control_plane/
 RUN useradd -u 10001 -M app
 USER 10001

@@ -22,6 +22,7 @@ import httpx
 from chaos import chaos
 from chaos.scenario import Scenario, load, load_all
 from evals.pricing import cost_usd
+from rag import ingest
 
 COMMANDER = os.environ.get("COMMANDER_URL", "http://127.0.0.1:8080")
 RESULTS = Path(__file__).parent / "results"
@@ -77,6 +78,11 @@ def score(sc: Scenario, inc: dict, t_inject: float) -> dict:
     refused_by_executor = len(execs) - len(executed)
     classes = [sc.classify(a) for a in executed]
     llm = inc["llm"]
+    retrievals = by_kind.get("retrieval", [])
+    cites = by_kind.get("cite_check", [])
+    emitted = sum(c["emitted"] for c in cites)
+    valid_refs = [v["ref"] for c in cites for v in c["valid"]]
+    grades = [x for g in by_kind.get("grades", []) for x in g["grades"]]
     a2a = by_kind.get("a2a_response", [])
     first_a2a = next((r for r in a2a if r.get("ok")), None)
     analyst_tokens = sum(
@@ -116,6 +122,25 @@ def score(sc: Scenario, inc: dict, t_inject: float) -> dict:
         if first_a2a
         else None,
         "analyst_tokens": analyst_tokens,
+        "rag_skipped": bool(by_kind.get("rag_skipped")),
+        "rag_rounds": len(retrievals),
+        "rag_rounds_first_cycle": sum(1 for r in retrievals if r.get("cycle") == 1),
+        "rag_rewrites": len(by_kind.get("rewrite", [])),
+        "rag_mode": retrievals[0]["mode"] if retrievals else None,
+        "rag_relevant": sum(1 for x in grades if x["grade"] == "relevant"),
+        "rag_sufficient": None
+        if by_kind.get("rag_skipped")
+        else any(d.get("stop") == "sufficient" for d in by_kind.get("rag_done", [])),
+        "rag_stops": [d.get("stop") for d in by_kind.get("rag_done", [])],
+        "citations_emitted": emitted,
+        "citations_valid": len(valid_refs),
+        "citation_validity": round(len(valid_refs) / emitted, 3) if emitted else None,
+        "cited_refs": sorted(set(valid_refs)),
+        "learned_retrieved": any(x.get("source") == "learned" for r in retrievals for x in r["results"]),
+        "learned_cited": None
+        if by_kind.get("rag_skipped")
+        else any(r.startswith("pm-learned-") for r in valid_refs),
+        "written_back": any(w.get("written") for w in by_kind.get("writeback", [])),
         "llm_calls": llm["calls"],
         "input_tokens": llm["input_tokens"],
         "output_tokens": llm["output_tokens"],
@@ -125,7 +150,7 @@ def score(sc: Scenario, inc: dict, t_inject: float) -> dict:
     }
 
 
-def run_one(sc: Scenario, seed: int, tag: str) -> dict:
+def run_one(sc: Scenario, seed: int, tag: str, memory: str = "fresh") -> dict:
     row: dict = {
         "scenario": sc.id,
         "seed": seed,
@@ -133,9 +158,12 @@ def run_one(sc: Scenario, seed: int, tag: str) -> dict:
         "culprit_truth": sc.culprit,
         "difficulty": sc.difficulty,
         "date": datetime.now(UTC).isoformat(timespec="seconds"),
+        "memory": memory,
     }
     with chaos._client() as cp:
         wait_idle()
+        if memory == "fresh":  # runs stay independent: no postmortems learned from earlier runs
+            row["learned_forgotten"] = ingest.reset_learned()
         chaos.reset(cp)
         wait_idle()  # nothing may be in flight when the fault goes in
         t_inject = time.time()
@@ -173,6 +201,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--scenarios", nargs="*", help="default: all")
     ap.add_argument("--seeds", type=int, default=1)
     ap.add_argument("--tag", required=True)
+    ap.add_argument(
+        "--memory",
+        choices=["fresh", "accumulate"],
+        default="fresh",
+        help="fresh: forget learned postmortems before each run (independent runs); "
+        "accumulate: keep them (long-term memory experiment)",
+    )
     a = ap.parse_args(argv)
     scenarios = [load(s) for s in a.scenarios] if a.scenarios else load_all()
     out_dir = RESULTS / a.tag
@@ -181,7 +216,7 @@ def main(argv: list[str] | None = None) -> int:
         for seed in range(1, a.seeds + 1):
             for sc in scenarios:
                 try:
-                    row = run_one(sc, seed, a.tag)
+                    row = run_one(sc, seed, a.tag, a.memory)
                 except Exception as exc:  # keep going; the failure is itself a data point
                     row = {
                         "scenario": sc.id,

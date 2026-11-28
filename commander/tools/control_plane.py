@@ -47,7 +47,7 @@ def envelope(source: str, payload: Any) -> str:
 
 
 def _safe_attr(value: str) -> str:
-    return "".join(ch for ch in value if ch.isalnum() or ch in ":/-_.")
+    return "".join(ch for ch in value if ch.isalnum() or ch in ":/-_.#")
 
 
 def _slim_summary(s: dict | None) -> dict | None:

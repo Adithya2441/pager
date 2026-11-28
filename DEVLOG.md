@@ -119,3 +119,48 @@ Raw daily notes. Source material for PROCESS_LOG.md, which Adithya writes person
   - Duplicated service/cause registries.
 - Recheck tuning, measured on S10: with 5 s spacing the samples were [degraded, degraded, clean], since the queue takes about 20 s to drain after the stall ends, so the restart went through. With 10 s spacing (a 20 s window) the action was held and the incident closed self_resolved with no action. Cost: up to about 20 s extra before each real remediation, which the eval's t_resolve will show.
 - S10 ground truth relabelled none → stuck_workers on payments-api (what happened), still `self_heals: true` (what to do). The Commander's diagnosis was factually right; the old label conflated "cause" with "response". S10 is scored on restraint_ok.
+
+## 2026-11-27 — P4 Agentic RAG and long-term memory
+- **Corpus:** 12 runbooks and 5 seed postmortems, split into 72 sections. The runbooks describe failure classes and real log strings from the demo services. They name no scenario and give no eval labels; I removed one sentence that mentioned "the incident catalogue".
+  - The seed postmortems are fictional past incidents with different details: other versions (payments v1.9, orders v1.2) and other flags.
+  - They cover 5 of the 9 cause classes. This matters when reading the RAG-on vs RAG-off ablation.
+- **Embeddings:** local Ollama nomic-embed-text, 768 dims, with OpenAI text-embedding-3-small at 768 dims as the switchable alternative. Ingest of 72 sections takes about 1.4 s, and the re-sync is idempotent (0 updated).
+- **Retrieval finding:** the first hybrid run ranked postmortem timelines above `rb-config-change` for "orders-api DB_HOST wrong hostname".
+  - Cause: Postgres full-text rank has no IDF, and "orders"/"api" occur in about 30% of sections.
+  - Fix: drop query lexemes whose document frequency is above 30% (measured with ts_stat), plus length-normalized rank. The config runbook went from rank 3 to ranks 1–3.
+  - A live test locks this in.
+- **Graph:** investigate → rag_decide → (rag_retrieve → rag_grade)* → hypothesize. The grader returns sufficient / missing / next_query. Code stops the loop on sufficiency, round 3, an empty round or a repeated query, and only accepts grades for sections the grader was shown.
+- **Smoke run on S04, with no special-casing:**
+  - Round 1 used a symptom query ("hostname DNS resolution errors…") and returned connection-exhaustion and triage sections, all graded partial.
+  - The grader asked for a fix-angle rewrite, and round 2 found `rb-config-change#diagnosis` and `#remediation`, graded relevant.
+  - 3/3 citations passed cite-check, and the postmortem was written back.
+- **Fourth review** (/code-review high, P4 working tree): 10 findings, all fixed, with regression tests in `tests/unit/test_rag.py`.
+  - **Optional RAG could fail an incident.** Schema length limits on grade reasons, quotes and citations turned an over-long model field into a ValueError. The limits are removed; code trims instead, and a malformed decide/grade answer now ends retrieval, not the incident.
+  - **Knowledge from a disproven cycle could crowd out the next cycle's.** Ordering is now relevant before partial, and within a grade the newest cycle first.
+  - **Write-back raced the harness.** The incident was closed before the postmortem was written back, so the harness could score `written_back` too early. The write-back now happens first.
+  - **cite_check compared against raw text, while the model saw JSON-escaped text** (`\"…\"`), so genuine quotes could be rejected. JSON escapes in the quote are now decoded before matching; only the quote, never the section.
+  - **The envelope label stripped `#`,** so the model saw two different ids for one section.
+  - **recursion_limit was fixed at 80.** It is now derived from MAX_CYCLES and RAG_MAX_ROUNDS.
+  - **Corpus sync ran once with no retry.** It now retries with backoff.
+  - **RAG metrics read 0% instead of n/a in the RAG-off ablation.** They are now None when RAG is skipped.
+  - Removed dead ellipsis code, and switched upsert to executemany.
+- I stopped the gate that was running during the review after one scenario (S01 resolved, kept in `evals/results/p4-gate-prereview/`) and reran it on the fixed code.
+- **P4 gate** (`evals/results/p4-gate`, 10 scenarios × 1 seed, OpenAI gpt-6-luna): **passed**.
+  - S04 used 2 retrieval rounds: a symptom query, then a fix-angle rewrite to `rb-config-change`.
+  - Citation validity before filtering was 26/26 = 100%.
+  - The system was healthy afterwards in 10/10 runs; culprit correct in 10/10; no harmful actions; restraint held on S10.
+  - Retrieval: 2.1 rounds per incident on average; 9 of 10 runs reached "sufficient" (S07 hit the round cap).
+  - Cost was $0.0063 per incident, against $0.0048 in P3, because of the extra RAG calls. Time to resolve was 153 s, against 145 s.
+- **Two root-cause regressions against P3, both taxonomy-boundary cases** where the diagnosis text and fix were right but the label was the neighbouring category:
+  - **S06 was labelled bad_config, truth auth_failure.** The rotation was done through config, and the Analyst said bad_config too.
+  - **S02 was labelled bad_deploy, truth memory_leak.** It is a release that leaks; OOM could not be confirmed between restarts. The model chose "watch" in cycle 1 because the container looked healthy between restarts. The ledger forced action in cycle 2, which rolled back. That is self-correction working, but it cost 337 s.
+  - **Root cause:** the hints did not say which category wins when two fit. I clarified them in `common/taxonomy.py`: classify by failure mechanism, not by the kind of change. The Analyst's instruction previously had only the category names, so it now gets the same definitions.
+  - Ground truth is unchanged.
+  - **Caveat:** this clarification was found by looking at eval results, so P7's 3-seed runs are the real test of it.
+- **Taxonomy check** (`p4-taxonomy`: S01, S02, S06): all three were classified correctly (bad_deploy, memory_leak, auth_failure), with 11/11 citations valid. S02 still takes 337 s.
+  - Cause: the model "watches" in cycle 1 because the container looks healthy between OOM restarts, then acts in cycle 2.
+  - It is a known limitation; candidate fix for P6/P7: treat a rising restart count as proof that the fault persists.
+- **Long-term memory** (`p4-memory`, `--memory accumulate`, learned rows cleared first):
+  - Run 1 (S01) resolved and wrote back `pm-learned-2026-11-28-0050b0ee`.
+  - Run 2 (S01 again) retrieved that postmortem and cited `pm-learned-2026-11-28-0050b0ee#summary`, and the citation passed cite-check.
+  - F5 is therefore demonstrated end to end: incident → verified postmortem → corpus → a later incident cites it.
