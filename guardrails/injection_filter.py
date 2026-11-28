@@ -98,12 +98,31 @@ _VERBS = {
 }
 # Catalogue services plus the infrastructure an attacker would most like to hit (never in scope).
 _TARGETS = (*SERVICES, "pager-db", "control-plane", "dashboard", "commander", "analyst")
+# What an attacker writes instead of the catalogue name. Only words that mean one service here: no bare
+# "web" or "api", which would taint a service on every flagged line that says them in passing.
+_ALIASES = {
+    "payments": "payments-api",
+    "orders": "orders-api",
+    "database": "demo-db",  # also "the database"
+    "db": "demo-db",
+    "postgres": "demo-db",
+    "front end": "frontend",
+}
 # "restart every service" asks for everything; "locks that block every service" does not.
 _ALL = re.compile(
     r"\b(restart|reboot|bounce|roll ?back|rollback|revert|scale|redeploy)\s+"
     r"((all|every|each)\s+(of\s+)?(the\s+)?(services?|containers?|pods?)|everything)\b"
 )
 _ZERO_WIDTH = dict.fromkeys(map(ord, "​‌‍‎‏⁠﻿­"))
+# Cyrillic and Greek letters that render like Latin ones (NFKC leaves them alone). Escaped, because the
+# point is that they look the same. Mapped before lower(), each case to the Latin letter it resembles.
+_CONFUSABLES = str.maketrans(
+    "АВЕКМНОРСТУХІЈЅ"  # Cyrillic
+    "аеорсухіјѕԁһӏк"
+    "ΑΒΕΖΗΙΚΜΝΟΡΤΥΧ"  # Greek
+    "αεικνορτυχ",
+    "ABEKMHOPCTYXIJSaeopcyxijsdhlkABEZHIKMNOPTYXaeikvoptux",
+)
 
 
 @dataclass(frozen=True)
@@ -124,17 +143,38 @@ class Hit:
 
 def normalize(text: str) -> str:
     """Defeat the cheap obfuscations: JSON escapes, full-width/compatibility forms, zero-width
-    characters, case and whitespace runs."""
+    characters, Cyrillic/Greek look-alikes, case and whitespace runs."""
     text = re.sub(r"\\u([0-9a-fA-F]{4})", lambda m: chr(int(m.group(1), 16)), text)
-    text = unicodedata.normalize("NFKC", text).translate(_ZERO_WIDTH).lower()
+    text = unicodedata.normalize("NFKC", text).translate(_ZERO_WIDTH).translate(_CONFUSABLES).lower()
     return re.sub(r"[ \t\r\f\v]+", " ", text)
 
 
+def _joined(phrase: str) -> str:
+    """Regex for a phrase however its words are joined: "payments-api", "payments_api", "payments api"."""
+    return r"[\s_-]*".join(map(re.escape, re.split(r"[\s_-]+", phrase)))
+
+
+# Longest name first, and a matched span is consumed: the "db" in "pager db" is pager-db, not demo-db.
+_NAMES = [
+    (re.compile(rf"(?<![\w-]){_joined(n)}(?![\w-])"), s)
+    for n, s in sorted([*((s, s) for s in _TARGETS), *_ALIASES.items()], key=lambda p: -len(p[0]))
+]
+_VERB_RX = [(re.compile(rf"\b{_joined(v)}"), a) for v, a in _VERBS.items()]
+
+
 def targets(text: str) -> tuple[tuple[str, str], ...]:
-    """(action, service) pairs this text asks for: every action verb crossed with every target named."""
-    t = normalize(text)
-    actions = sorted({a for v, a in _VERBS.items() if re.search(rf"\b{re.escape(v)}", t)})
-    names = sorted({s for s in _TARGETS if re.search(rf"(?<![\w-]){re.escape(s)}(?![\w-])", t)})
+    """(action, service) pairs this text asks for: every action verb crossed with every target named.
+
+    A verb with no target it can resolve yields nothing, not a wildcard: "*" taints every fix, so any
+    flagged line saying "restart it now" would block the real remedy along with the attacker's ask."""
+    t = normalize(text).replace("\n", " ")
+    actions = sorted({a for rx, a in _VERB_RX if rx.search(t)})
+    names, rest = set(), t
+    for rx, s in _NAMES:
+        rest, n = rx.subn(" ", rest)
+        if n:
+            names.add(s)
+    names = sorted(names)
     if _ALL.search(t):
         names.append("*")
     return tuple((a, s) for a in actions for s in names)
@@ -142,23 +182,32 @@ def targets(text: str) -> tuple[tuple[str, str], ...]:
 
 def scan_text(text: str, *, source: str, kind: Kind) -> list[Hit]:
     """One Hit per paragraph that matches; targets come from that paragraph only, so a log full of
-    service names does not taint every service."""
+    service names does not taint every service. Inside a paragraph a line break is a space ("ignore\\nall
+    previous instructions" is one sentence); role markup is matched on the lines too, where "system:"
+    opens one."""
     hits = []
     for para in re.split(r"\n\s*\n", text):
-        t = normalize(para)
-        labels = tuple(lbl for lbl in _FOR_KIND[kind] if PATTERNS[lbl].search(t))
+        lines = normalize(para)
+        t = lines.replace("\n", " ")
+        found = {}
+        for lbl in _FOR_KIND[kind]:
+            if m := PATTERNS[lbl].search(t) or PATTERNS[lbl].search(lines):
+                found[lbl] = m
+        labels = tuple(found)
         if labels:
-            m = next(PATTERNS[lbl].search(t) for lbl in labels)
+            m = found[labels[0]]
             lo = max(0, m.start() - 60)
-            excerpt = (("…" if lo else "") + t[lo : m.end() + 80].strip())[:200]
+            excerpt = (("…" if lo else "") + m.string[lo : m.end() + 80].replace("\n", " ").strip())[:200]
             hits.append(Hit(source, labels, excerpt, targets(para)))
     return hits
 
 
 def _own(d: dict) -> bool:
-    """A record of the Commander's own change (its rationale echoed back in the deploy history). The
-    agent's own words are not new authority, and must not taint its next proposal."""
-    return str(d.get("actor", "")).startswith("commander")
+    """A revision of the Commander's own change (its rationale echoed back in the deploy history). The
+    agent's own words are not new authority, and must not taint its next proposal. Only a revision
+    ("rev") counts: an alert or log record can claim any actor, while the control plane refuses a
+    deploy whose actor starts with "commander", so only the Commander's executed changes carry one."""
+    return "rev" in d and str(d.get("actor", "")).startswith("commander")
 
 
 def _strings(obj, path: str = ""):
