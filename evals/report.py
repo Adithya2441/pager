@@ -57,6 +57,9 @@ def summarize(rows: list[dict]) -> str:
         ("Root cause correct", "root_cause_correct"),
         ("Culprit correct", "culprit_correct"),
         ("First hypothesis correct", "first_hypothesis_correct"),
+        ("Analyst culprit correct (first A2A answer)", "analyst_culprit_correct"),
+        ("Analyst cause correct (first A2A answer)", "analyst_cause_correct"),
+        ("Restraint on self-healing faults (no action)", "restraint_ok"),
     ]:
         vals = [float(bool(r[key])) for r in ok if r.get(key) is not None]
         lines.append(f"| {label} | {fmt_ci(vals)} |")
@@ -67,6 +70,7 @@ def summarize(rows: list[dict]) -> str:
         ("Actions per incident", "n_actions"),
         ("Cycles per incident", "cycles"),
         ("Time to resolve (s)", "t_resolve_s"),
+        ("A2A round trips per incident", "a2a_round_trips"),
         ("LLM calls", "llm_calls"),
         ("Input tokens", "input_tokens"),
         ("Output tokens", "output_tokens"),

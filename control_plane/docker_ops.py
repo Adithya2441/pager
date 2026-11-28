@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import time
+from datetime import datetime
 
 import docker
 from docker.models.containers import Container
@@ -53,7 +54,7 @@ class DockerOps:
         since = int(time.time() - since_s)
         records: list[dict] = []
         for c in self.containers(service):
-            raw = c.logs(since=since, timestamps=False, tail=limit).decode(errors="replace")
+            raw = c.logs(since=since, timestamps=True, tail=limit).decode(errors="replace")
             for line in raw.splitlines():
                 records.append(_parse_log(line, c.name))
         records.sort(key=lambda r: r.get("ts") or 0)
@@ -122,14 +123,30 @@ class DockerOps:
 
 
 def _parse_log(line: str, container: str) -> dict:
+    """Parse one `docker logs --timestamps` line. Docker's own timestamp is the fallback `ts`, so
+    plain-text lines (Postgres) can be filtered by time like the JSON ones."""
+    stamp, _, body = line.partition(" ")
+    docker_ts = _rfc3339(stamp)
+    if docker_ts is None:  # no timestamp prefix
+        body = line
     try:
-        rec = json.loads(line)
+        rec = json.loads(body)
         if isinstance(rec, dict):
+            rec.setdefault("ts", docker_ts)
             rec["container"] = container
             return rec
     except json.JSONDecodeError:
         pass
-    return {"ts": None, "level": "RAW", "msg": line[:500], "container": container}
+    return {"ts": docker_ts, "level": "RAW", "msg": body[:500], "container": container}
+
+
+def _rfc3339(stamp: str) -> float | None:
+    try:
+        # docker: 2026-11-27T22:03:16.427123456Z (nanoseconds) -> trim to microseconds
+        head, _, frac = stamp.rstrip("Z").partition(".")
+        return datetime.fromisoformat(f"{head}.{(frac + '000000')[:6]}+00:00").timestamp()
+    except ValueError:
+        return None
 
 
 def all_service_names() -> list[str]:

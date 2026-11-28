@@ -12,6 +12,7 @@ import hmac
 import logging
 import os
 import threading
+import time
 from contextlib import asynccontextmanager
 from typing import Literal
 
@@ -156,7 +157,12 @@ def service_logs(
     level: str | None = None,
 ):
     _known(service)
+    # Never return lines from before the last reset (demo-db outlives resets; old scenarios' logs
+    # must not leak into the next one). Every line carries a timestamp (docker's, if not its own).
+    epoch = float(Ctx.store.get_meta("epoch", "0"))
+    since_s = max(10, min(since_s, int(time.time() - epoch) + 2))
     records = Ctx.ops.logs(service, since_s=since_s, limit=500)
+    records = [r for r in records if r.get("ts") is not None and r["ts"] >= epoch]
     if level:
         records = [r for r in records if str(r.get("level", "")).upper() == level.upper()]
     return {"service": service, "since_s": since_s, "records": records[-limit:]}
@@ -332,6 +338,7 @@ async def admin_reset():
             except httpx.HTTPError:
                 log.warning("loadgen unreachable during reset")
         await asyncio.to_thread(ensure_baseline, True)
+        Ctx.store.set_meta("epoch", repr(time.time()))  # persisted: survives control-plane restarts
     finally:
         Ctx.monitor.resume()
     return {"reset": True}

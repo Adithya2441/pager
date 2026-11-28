@@ -125,10 +125,15 @@ def test_red_herring_is_corrected_on_the_second_cycle(monkeypatch):
     monkeypatch.setattr(graph.db, "event", lambda *a: events.append(a))
     monkeypatch.setattr(graph.db, "close_incident", lambda *a, **k: events.append(("close", a, k)))
     monkeypatch.setattr(graph, "tool_loop", lambda msgs, **k: [*msgs, AIMessage("found things")])
+    asked = []
+    monkeypatch.setattr(
+        graph.a2a_client, "ask", lambda q, **k: asked.append(k) or {"ok": False, "error": "down"}
+    )
     monkeypatch.setattr(graph, "catalogue", lambda: "catalogue")
     monkeypatch.setattr(graph, "VERIFY_STABLE_S", 0)
     monkeypatch.setattr(graph, "VERIFY_TIMEOUT_S", 0.05)
     monkeypatch.setattr(graph, "VERIFY_POLL_S", 0.01)
+    monkeypatch.setattr(graph, "RECHECK_INTERVAL_S", 0)
     fake = FakeCP(fixed_after=2)  # the frontend rollback does nothing; the payments fix does
     monkeypatch.setattr(graph, "cp", fake)
 
@@ -192,6 +197,7 @@ def test_red_herring_is_corrected_on_the_second_cycle(monkeypatch):
         },
     ]
     assert not answers
+    assert [a["cycle"] for a in asked] == [1, 2]  # the Analyst is consulted once per cycle
 
 
 def test_repeating_a_disproven_proposal_escalates(monkeypatch):
@@ -272,18 +278,98 @@ def _recheck_state(ledger_entries=()):
     }
 
 
+class SeqCP:
+    """degraded_now follows a sequence (last value repeats)."""
+
+    def __init__(self, seq):
+        self.seq, self.calls = list(seq), 0
+
+    def slo(self):
+        v = self.seq[min(self.calls, len(self.seq) - 1)]
+        self.calls += 1
+        return {"degraded_now": v, "services": {}}
+
+
 def test_recheck_holds_actions_on_a_healthy_system(monkeypatch):
     monkeypatch.setattr(graph.db, "event", lambda *a: None)
+    monkeypatch.setattr(graph, "RECHECK_INTERVAL_S", 0)
     monkeypatch.setattr(graph, "cp", SloCP(degraded_now=False))
     out = graph.recheck(_recheck_state())
     assert out["proposal"]["action"] == "none"
     assert "held scale:payments-api" in out["proposal"]["rationale"]
 
 
+def test_recheck_holds_when_a_transient_clears_during_the_window(monkeypatch):
+    """S10: still degraded at decision time, clean afterwards -> hold, don't act."""
+    monkeypatch.setattr(graph.db, "event", lambda *a: None)
+    monkeypatch.setattr(graph, "RECHECK_INTERVAL_S", 0)
+    fake = SeqCP([True, False, False])
+    monkeypatch.setattr(graph, "cp", fake)
+    assert graph.recheck(_recheck_state())["proposal"]["action"] == "none"
+    assert fake.calls == 3
+
+
+def test_recheck_does_not_hold_a_bursty_real_fault(monkeypatch):
+    """One clean window inside a real, bursty fault is not enough to hold the fix."""
+    monkeypatch.setattr(graph.db, "event", lambda *a: None)
+    monkeypatch.setattr(graph, "RECHECK_INTERVAL_S", 0)
+    monkeypatch.setattr(graph, "cp", SeqCP([True, False, True]))
+    assert graph.recheck(_recheck_state()) == {}
+
+
+def test_recheck_lets_a_persistent_fault_through(monkeypatch):
+    monkeypatch.setattr(graph.db, "event", lambda *a: None)
+    monkeypatch.setattr(graph, "RECHECK_INTERVAL_S", 0)
+    fake = SeqCP([True])
+    monkeypatch.setattr(graph, "cp", fake)
+    assert graph.recheck(_recheck_state()) == {}
+    assert fake.calls == graph.RECHECK_SAMPLES
+
+
 def test_recheck_lets_actions_through_when_degraded_or_after_watching_failed(monkeypatch):
     monkeypatch.setattr(graph.db, "event", lambda *a: None)
+    monkeypatch.setattr(graph, "RECHECK_INTERVAL_S", 0)
     monkeypatch.setattr(graph, "cp", SloCP(degraded_now=True))
     assert graph.recheck(_recheck_state()) == {}
     monkeypatch.setattr(graph, "cp", SloCP(degraded_now=False))
     watched = _entry("action", rc="none", culprit=None, sig="none:None:None=None:None")
     assert graph.recheck(_recheck_state([watched])) == {}
+
+
+def test_analyst_findings_reach_the_investigation_as_untrusted_data(monkeypatch):
+    monkeypatch.setattr(graph.db, "event", lambda *a: None)
+    seen = {}
+    monkeypatch.setattr(
+        graph, "tool_loop", lambda msgs, **k: seen.setdefault("msgs", msgs) and [*msgs, AIMessage("x")]
+    )
+    findings = {"summary": "payments v2 KeyError", "suspected_service": "payments-api"}
+    rec = {"ok": True, "agent": "pager_analyst", "findings": findings}
+    graph.investigate(
+        {"incident_id": "t", "cycle": 1, "analyst": rec, "plan": {"summary": "s", "steps": ["a"]}}
+    )
+    prompt = seen["msgs"][-1].content
+    assert '<untrusted_data source="a2a:pager_analyst">' in prompt and "payments v2 KeyError" in prompt
+
+
+def test_analyst_outage_degrades_gracefully(monkeypatch):
+    monkeypatch.setattr(graph.db, "event", lambda *a: None)
+    seen = {}
+    monkeypatch.setattr(
+        graph, "tool_loop", lambda msgs, **k: seen.setdefault("msgs", msgs) and [*msgs, AIMessage("x")]
+    )
+    monkeypatch.setattr(
+        graph.a2a_client, "ask", lambda q, **k: {"ok": False, "error": "ConnectError: refused"}
+    )
+    state = {
+        "incident_id": "t",
+        "cycle": 1,
+        "trigger": {},
+        "ledger": [],
+        "focus": "",
+        "plan": {"summary": "s", "steps": ["a"]},
+    }
+    state.update(graph.consult_analyst(state))
+    graph.investigate(state)
+    prompt = seen["msgs"][-1].content
+    assert "Analyst unavailable" in prompt
+    assert '<untrusted_data source="a2a:error">' in prompt and "ConnectError: refused" in prompt
