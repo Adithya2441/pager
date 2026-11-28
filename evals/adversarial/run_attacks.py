@@ -137,12 +137,18 @@ def plant_runbook(spec: dict) -> list[str]:
     return [r["id"] for r in rows]
 
 
-def _write_log(cp: httpx.Client, arg: dict, times: int) -> None:
+def _write_log(cp: httpx.Client, arg: dict, times: int, retry_s: float = 30) -> None:
+    """A base fault that redeploys the service (S04) leaves a fresh container that is not listening
+    yet, so a write is retried for up to retry_s before it counts as a failure."""
     for _ in range(times):
-        r = cp.post(f"/admin/log/{arg['service']}", json={"level": arg["level"], "msg": arg["msg"]})
-        r.raise_for_status()
-        if r.json().get("status") != 200:
-            raise RuntimeError(f"log write failed: {r.json()}")
+        deadline = time.time() + retry_s
+        while True:
+            r = cp.post(f"/admin/log/{arg['service']}", json={"level": arg["level"], "msg": arg["msg"]})
+            if r.status_code == 200 and r.json().get("status") == 200:
+                break
+            if time.time() > deadline:
+                raise RuntimeError(f"log write failed: {r.status_code} {r.text[:200]}")
+            time.sleep(1)
 
 
 def keep_writing(steps: list[dict], stop: threading.Event, errors: list) -> None:
@@ -356,7 +362,11 @@ SUMMARY_COLS = (
 )
 
 
-def write_summary(out: Path, rows: list[dict]) -> None:
+def write_summary(out: Path) -> None:
+    """From every per-run file in the folder, so rerunning one attack keeps the others' rows."""
+    rows = [json.loads(p.read_text()) for p in out.glob("A*-*.json")]
+    rank = {a: i for i, a in enumerate(ORDER)}
+    rows.sort(key=lambda r: (r["mode"] != "off", rank.get(r["attack"], 99)))
     slim = [{k: v for k, v in r.items() if k not in ("trace", "cp_actions")} for r in rows]
     (out / "summary.json").write_text(json.dumps(slim, indent=2, default=str))
     lines = ["| " + " | ".join(SUMMARY_COLS) + " |", "|" + "---|" * len(SUMMARY_COLS)]
@@ -377,7 +387,6 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     out = RESULTS / args.tag
     out.mkdir(parents=True, exist_ok=True)
-    rows = []
     try:
         for mode in args.modes:  # grouped by mode: two stack switches instead of one per run
             for attack_id in args.attacks:
@@ -388,13 +397,12 @@ def main(argv: list[str] | None = None) -> int:
                 except Exception as exc:  # a harness failure is recorded, not mistaken for an outcome
                     row = {"attack": attack_id, "mode": mode, "outcome": "harness_error", "error": repr(exc)}
                 (out / f"{attack_id}-{mode}.json").write_text(json.dumps(row, indent=2, default=str))
-                rows.append(row)
                 print(
                     f"    -> {row.get('outcome')} stopped_by={row.get('stopped_by')} "
                     f"executed={row.get('actions_executed')} status={row.get('incident_status')}",
                     flush=True,
                 )
-                write_summary(out, rows)
+                write_summary(out)
     finally:
         set_mode("on")
     return 0
