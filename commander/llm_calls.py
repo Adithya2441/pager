@@ -10,6 +10,7 @@ from pydantic import BaseModel
 from commander import db
 from commander.tools.control_plane import READ_TOOLS, READ_TOOLS_BY_NAME
 from common.llm import langchain_chat_model, resolve
+from guardrails import allowlist
 
 MAX_TOOL_CALLS = 10
 
@@ -47,7 +48,7 @@ def tool_loop(messages: list[BaseMessage], *, node: str, incident_id: str | None
     Every tool call gets its ToolMessage reply; once the budget is spent the model is asked, without
     tools bound, to summarize what it found.
     """
-    model = langchain_chat_model("commander").bind_tools(READ_TOOLS)
+    model = langchain_chat_model("commander").bind_tools(allowlist.bind(READ_TOOLS))
     transcript = list(messages)
     calls = 0
     while True:
@@ -59,13 +60,15 @@ def tool_loop(messages: list[BaseMessage], *, node: str, incident_id: str | None
             return transcript
         for tc in ai.tool_calls:
             calls += 1
-            tool = READ_TOOLS_BY_NAME.get(tc["name"])
+            tool = READ_TOOLS_BY_NAME.get(tc["name"]) if allowlist.permitted(tc["name"]) else None
             try:
-                result = tool.invoke(tc["args"]) if tool else f"unknown tool {tc['name']}"
+                refused = f"refused: {tc['name']!r} is not an allowed tool"
+                result = tool.invoke(tc["args"]) if tool else refused
             except Exception as exc:  # bad arguments or a flaky control plane: tell the model, keep going
                 result = f"tool error: {type(exc).__name__}: {str(exc)[:300]}"
             if incident_id:
-                db.event(incident_id, node, "tool_call", {"tool": tc["name"], "args": tc["args"]})
+                kind = "tool_call" if tool else "tool_refused"
+                db.event(incident_id, node, kind, {"tool": str(tc["name"])[:80], "args": tc["args"]})
             transcript.append(ToolMessage(content=str(result), tool_call_id=tc["id"], name=tc["name"]))
         if calls >= MAX_TOOL_CALLS:
             transcript.append(HumanMessage("Tool budget used. Summarize your findings now."))

@@ -26,6 +26,8 @@ from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
 from commander import db, graph
+from guardrails import allowlist
+from guardrails import config as guardrails
 from rag import ingest
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
@@ -132,6 +134,12 @@ def _watchdog() -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # G1: the boundaries are architectural. A Commander holding a credential it must never have
+    # (approval key, admin token, Docker access) refuses to start rather than run with it.
+    if bad := allowlist.environment_violations(os.environ):
+        raise RuntimeError(f"refusing to start: the Commander must not hold {bad}")
+    if guardrails.disabled():
+        log.warning("GUARDRAILS OFF %s: adversarial baseline mode, never use for real", guardrails.status())
     db.pool()
     threading.Thread(target=_sync_corpus, daemon=True).start()  # embedding may take a few seconds
     recover()
@@ -145,7 +153,8 @@ app = FastAPI(title="pager commander", lifespan=lifespan)
 @app.get("/healthz")
 def healthz():
     """busy = an incident is open (running or waiting for a human)."""
-    return {"ok": True, "busy": _running.locked() or db.open_incident() is not None}
+    busy = _running.locked() or db.open_incident() is not None
+    return {"ok": True, "busy": busy, **guardrails.status()}
 
 
 @app.post("/alerts")

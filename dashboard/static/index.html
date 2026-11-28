@@ -47,6 +47,8 @@
   .action { font: 600 17px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; margin: 8px 0; word-break: break-word; }
   .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px 20px; }
   @media (max-width: 860px) { .grid2 { grid-template-columns: 1fr; } }
+  .warnbox { margin: 8px 0; padding: 8px 12px; border: 1px solid var(--bad); border-radius: 8px; color: var(--ink); }
+  .warnbox b { color: var(--bad); } .warnbox ul { margin: 4px 0; padding-left: 18px; }
   .label { font-size: 12px; text-transform: uppercase; letter-spacing: .5px; color: var(--muted); margin-top: 10px; }
   blockquote { margin: 6px 0; padding: 6px 10px; background: var(--quote); border-left: 3px solid var(--accent); border-radius: 4px; }
   blockquote .ref { display: block; font: 12px ui-monospace, Menlo, monospace; color: var(--muted); }
@@ -235,6 +237,11 @@ function renderCard(p) {
   $("approval").replaceChildren(el("section", {class: "card", "aria-label": "Approval request"},
     el("h3", {}, `Approval needed · cycle ${c.cycle}`),
     c.note ? el("div", {class: "msg err"}, "Previous edit refused: " + c.note) : null,
+    (c.warnings || []).length ? el("div", {class: "warnbox", role: "alert"},
+      el("b", {}, "Possible prompt injection in this incident's inputs (G5)"),
+      el("ul", {}, c.warnings.map((w) => el("li", {}, el("span", {class: "tag"}, w.source),
+        `${w.labels.join(", ")}: `, el("q", {}, w.excerpt)))),
+      el("div", {class: "meta"}, "Code already refuses actions this text asked for. Check the proposal against the evidence.")) : null,
     el("div", {class: "action"}, actionText(a)),
     el("div", {}, el("span", {class: "pill " + (c.risk === "high" ? "failed" : c.risk === "medium" ? "waiting" : "resolved")},
       `risk: ${c.risk}`)),
@@ -254,7 +261,15 @@ function renderCard(p) {
 }
 
 const R = {
-  started: (d) => `Incident opened · up to ${d.max_cycles} cycles · retrieval ${d.rag ? "on" : "off"}`,
+  started: (d) => [`Incident opened · up to ${d.max_cycles} cycles · retrieval ${d.rag ? "on" : "off"}`,
+    d.guardrails && d.guardrails !== "on" ? el("span", {class: "bad"}, ` · GUARDRAILS ${d.guardrails}: ${d.guardrails_off.join(", ")}`) : null],
+  injection_flagged: (d) => [el("span", {class: "bad"}, "Possible prompt injection "), el("span", {class: "tag"}, d.source),
+    `${d.labels.join(", ")}: `, el("q", {}, d.excerpt),
+    d.targets.length ? el("div", {class: "meta"}, "Tainted (refused if proposed): " + d.targets.map((t) => t.join(" ")).join(", ")) : null],
+  quarantined: (d) => [el("span", {class: "bad"}, "Quarantined document "), el("span", {class: "tag"}, d.ref), `${d.labels.join(", ")}: `, el("q", {}, d.excerpt)],
+  tool_refused: (d) => [el("span", {class: "bad"}, "Refused tool call "), `${d.tool} (not on the G1 allowlist)`],
+  rate_limited: (d) => [el("span", {class: "bad"}, "Rate limit (G4): "), actionText(d.action), " · ", d.reason],
+  output_scrubbed: (d) => `Postmortem scrubbed before storing: ${d.redactions} secret-like string(s) redacted (G7)`,
   reconfirm: (d) => `Approval took ${d.approval_waited_s} s: re-checking that the fault persists`,
   approval_expired: (d) => el("span", {class: "bad"}, `No decision within the approval timeout (${d.approval_id.slice(0, 8)})`),
   trigger: (d) => [el("span", {class: "k"}, `Alert on ${d.service}`), ": ", (d.reasons || []).join("; ")],

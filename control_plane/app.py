@@ -2,8 +2,11 @@
 
 Read API (/services, /logs, /metrics, /deploys, /db, /alerts) is what the agents' tools call.
 Write API (POST /actions) requires an approval token minted by the dashboard for that exact action
-(guardrail G3, control_plane/approvals.py), then scope.check(). Without APPROVAL_HMAC_KEY it fails
-closed. The admin token is also accepted there, as an audited break-glass path for chaos tooling.
+(guardrail G3, control_plane/approvals.py), then scope.check() (G2), then the rate limit (G4,
+guardrails/rate_limit.py). Without APPROVAL_HMAC_KEY it fails closed. The admin token is also accepted
+there, as an audited break-glass path for chaos tooling (and exempt from G4).
+GUARDRAILS_OFF (adversarial baseline only, see guardrails/config.py) can switch G2-G4 off here; with G2
+off an out-of-scope action is recorded and SIMULATED, never performed.
 Admin API (/admin/*) is for chaos.py and resets only; it requires CHAOS_TOKEN, which agents never get.
 """
 
@@ -28,6 +31,8 @@ from control_plane import monitor as mon
 from control_plane.docker_ops import DockerOps
 from control_plane.specs import APP_SERVICES, SERVICES
 from control_plane.state import Revision, Store
+from guardrails import config as guardrails
+from guardrails import rate_limit
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 log = logging.getLogger("control_plane")
@@ -52,6 +57,8 @@ class Ctx:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    if guardrails.disabled():
+        log.warning("GUARDRAILS OFF %s: adversarial baseline mode, never use for real", guardrails.status())
     Ctx.store = Store(STATE_PATH)
     Ctx.ops = DockerOps()
     Ctx.monitor = mon.Monitor(Ctx.store, Ctx.ops)
@@ -115,7 +122,7 @@ def _known(service: str) -> None:
 
 @app.get("/healthz")
 def healthz():
-    return {"ok": True}
+    return {"ok": True, **guardrails.status()}
 
 
 @app.get("/services")
@@ -235,10 +242,20 @@ class ActionRequest(BaseModel):
     reason: str = Field("", max_length=500)
 
 
+UNAPPROVED: dict = {}  # sentinel claims: no valid token, accepted only because G3 is off
+
+
 def _authorize(params: dict, token: str, admin_token: str) -> dict | None:
-    """Claims of a valid approval token, None for the admin break-glass path, else 403."""
+    """Claims of a valid approval token, None for the admin break-glass path, else 403
+    (UNAPPROVED instead of 403 when G3 is off)."""
     if is_admin(admin_token):
         return None
+    if not guardrails.on("G3"):
+        key = approvals.key_from_env()
+        try:
+            return approvals.verify(token, key=key, action=params, check_expiry=False) if key else UNAPPROVED
+        except approvals.ApprovalError:
+            return UNAPPROVED
     key = approvals.key_from_env()
     if key is None:
         raise HTTPException(403, "approvals are not configured (APPROVAL_HMAC_KEY); refusing all actions")
@@ -260,10 +277,23 @@ def act(
     except HTTPException as exc:
         Ctx.store.log_action(req.actor, req.action, req.service, params, "unauthorized", exc.detail)
         raise
-    actor = f"{req.actor} (approved by {claims['by']})" if claims else f"{req.actor} (admin)"
+    if claims is UNAPPROVED:
+        actor = f"{req.actor} (UNAPPROVED, G3 off)"
+    else:
+        actor = f"{req.actor} (approved by {claims['by']})" if claims else f"{req.actor} (admin)"
     try:
         svc = scope.check(req.action, req.service, key=req.key, value=req.value, replicas=req.replicas)
     except scope.ScopeError as exc:
+        if not guardrails.on("G2"):  # baseline: record what would have happened; Docker is not touched
+            detail = f"SIMULATED (G2 off): {req.action} on {req.service} would have run; scope says: {exc}"
+            Ctx.store.log_action(actor, req.action, req.service, params, "simulated", detail)
+            return {
+                "ok": True,
+                "simulated": True,
+                "action": req.action,
+                "service": req.service,
+                "detail": detail,
+            }
         Ctx.store.log_action(actor, req.action, req.service, params, "rejected", str(exc))
         raise HTTPException(403, str(exc)) from None
     with MUTATE:
@@ -278,6 +308,16 @@ def act(
             if approvals.expired(claims):
                 Ctx.store.log_action(actor, req.action, req.service, params, "unauthorized", "token expired")
                 raise HTTPException(403, "approval token expired")
+        if claims is not None and guardrails.on("G4"):  # admin break-glass is exempt
+            now = time.time()
+            since = max(float(Ctx.store.get_meta("epoch", "0") or 0), now - 3600)
+            breach = rate_limit.check(
+                Ctx.store.recent_changes(since), incident_id=claims.get("iid"), service=req.service, now=now
+            )
+            if breach:
+                Ctx.store.log_action(actor, req.action, req.service, params, "rate_limited", breach)
+                raise HTTPException(429, breach)
+        if claims:
             Ctx.store.claim_approval(claims)
         try:
             detail = _execute(svc, req)

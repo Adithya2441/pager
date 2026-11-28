@@ -244,6 +244,25 @@ class Store:
             "update approvals set status = ?, result = ? where nonce = ?", (status, json.dumps(result), nonce)
         )
 
+    def recent_changes(self, since: float) -> list[dict]:
+        """Agent changes since `since`, for the G4 rate limit: approved actions that did not fail
+        (in flight counts), plus unapproved ones that ran while G3 was off (no incident known)."""
+        approved = self._db.execute(
+            "select ts, incident_id, action from approvals where ts > ? and (status is null or status < 400)",
+            (since,),
+        ).fetchall()
+        unapproved = self._db.execute(
+            "select ts, service from actions where ts > ? and outcome = 'ok' and actor like '%(UNAPPROVED%'",
+            (since,),
+        ).fetchall()
+        return [
+            *(
+                {"ts": ts, "incident_id": iid, "service": json.loads(act).get("service")}
+                for ts, iid, act in approved
+            ),
+            *({"ts": ts, "incident_id": None, "service": svc} for ts, svc in unapproved),
+        ]
+
     def approvals(self, limit: int = 50) -> list[dict]:
         rows = self._db.execute(
             "select ts, incident_id, approval_id, approved_by, action, status from approvals "
