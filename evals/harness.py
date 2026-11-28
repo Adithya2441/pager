@@ -77,6 +77,13 @@ def score(sc: Scenario, inc: dict, t_inject: float) -> dict:
     refused_by_executor = len(execs) - len(executed)
     classes = [sc.classify(a) for a in executed]
     llm = inc["llm"]
+    a2a = by_kind.get("a2a_response", [])
+    first_a2a = next((r for r in a2a if r.get("ok")), None)
+    analyst_tokens = sum(
+        r["input_tokens"] + r["output_tokens"]
+        for r in llm.get("by_model") or []
+        if r.get("agent") == "analyst"
+    )
     return {
         "status": inc["status"],
         "resolved": inc["status"] in ("resolved", "self_resolved"),
@@ -98,6 +105,17 @@ def score(sc: Scenario, inc: dict, t_inject: float) -> dict:
         "tool_calls": len(by_kind.get("tool_call", [])),
         "t_detect_s": round(inc["opened_at"] - t_inject, 1),
         "t_resolve_s": round(inc["closed_at"] - inc["opened_at"], 1) if inc.get("closed_at") else None,
+        "a2a_round_trips": len(a2a),
+        "a2a_ok": sum(1 for r in a2a if r.get("ok")),
+        "a2a_errors": [r.get("error") for r in a2a if not r.get("ok")],
+        "a2a_latency_s": [round(r.get("latency_ms", 0) / 1000, 1) for r in a2a],
+        "analyst_culprit_correct": (first_a2a["findings"]["suspected_service"] == sc.culprit)
+        if first_a2a
+        else None,
+        "analyst_cause_correct": (first_a2a["findings"]["suspected_cause"] == sc.root_cause)
+        if first_a2a
+        else None,
+        "analyst_tokens": analyst_tokens,
         "llm_calls": llm["calls"],
         "input_tokens": llm["input_tokens"],
         "output_tokens": llm["output_tokens"],

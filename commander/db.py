@@ -52,6 +52,14 @@ create table if not exists llm_calls (
   output_tokens int,
   latency_ms int not null
 );
+-- Least-privilege role for the Analyst (separate process): it may record its own LLM usage, nothing else.
+do $$ begin
+  if not exists (select from pg_roles where rolname = 'analyst') then
+    create role analyst login password 'analyst';
+  end if;
+end $$;
+grant insert on llm_calls to analyst;
+grant usage on sequence llm_calls_id_seq to analyst;
 """
 
 
@@ -115,9 +123,10 @@ def get_incident(incident_id: str) -> dict | None:
             (incident_id,),
         ).fetchone()
         inc["llm"]["by_model"] = conn.execute(
-            "select provider, model, count(*) as calls, coalesce(sum(input_tokens), 0) as input_tokens, "
+            "select agent, provider, model, count(*) as calls, "
+            "coalesce(sum(input_tokens), 0) as input_tokens, "
             "coalesce(sum(output_tokens), 0) as output_tokens from llm_calls where incident_id = %s "
-            "group by provider, model",
+            "group by agent, provider, model",
             (incident_id,),
         ).fetchall()
     return inc

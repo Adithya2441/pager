@@ -38,6 +38,10 @@ create table if not exists actions (
   outcome text not null,
   detail text not null
 );
+create table if not exists meta (
+  key text primary key,
+  value text not null
+);
 create table if not exists alerts (
   id integer primary key autoincrement,
   service text not null,
@@ -173,6 +177,15 @@ class Store:
         with self._lock:
             self._db.execute("delete from revisions")
             self._db.execute("delete from alerts")
+
+    # --- meta ---------------------------------------------------------------------------------
+
+    def set_meta(self, key: str, value: str) -> None:
+        self._db.execute("insert or replace into meta(key, value) values (?, ?)", (key, value))
+
+    def get_meta(self, key: str, default: str = "") -> str:
+        row = self._db.execute("select value from meta where key = ?", (key,)).fetchone()
+        return row[0] if row else default
 
     # --- action log --------------------------------------------------------------------------
 

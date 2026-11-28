@@ -1,6 +1,7 @@
 """Commander graph (LangGraph).
 
-  triage -> plan -> investigate -> hypothesize -> propose -> recheck -> approve -> execute -> verify
+  triage -> plan -> consult_analyst (A2A) -> investigate -> hypothesize -> propose -> recheck
+         -> approve -> execute -> verify
   propose refused twice   -> escalate -> postmortem -> END
   verify ok               -> postmortem -> END
   verify failed           -> reflect -> plan (next cycle); after MAX_CYCLES -> escalate
@@ -22,10 +23,10 @@ from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage
 from langgraph.checkpoint.postgres import PostgresSaver
 from langgraph.graph import END, START, StateGraph
 
-from commander import db, ledger, prompts
+from commander import a2a_client, db, ledger, prompts
 from commander.llm_calls import structured, text_of, tool_loop
 from commander.schemas import Hypothesis, Plan, Postmortem, ProposedAction, Reflection
-from commander.tools.control_plane import ControlPlane, list_services
+from commander.tools.control_plane import ControlPlane, envelope, list_services
 from control_plane import scope
 
 MAX_CYCLES = int(os.environ.get("COMMANDER_MAX_CYCLES", "3"))
@@ -33,6 +34,8 @@ VERIFY_STABLE_S = float(os.environ.get("VERIFY_STABLE_S", "40"))
 VERIFY_TIMEOUT_S = float(os.environ.get("VERIFY_TIMEOUT_S", "180"))
 VERIFY_POLL_S = float(os.environ.get("VERIFY_POLL_S", "5"))
 APPROVAL_MODE = os.environ.get("APPROVAL_MODE", "auto")  # P5 replaces "auto" with a human interrupt
+RECHECK_SAMPLES = int(os.environ.get("RECHECK_SAMPLES", "3"))
+RECHECK_INTERVAL_S = float(os.environ.get("RECHECK_INTERVAL_S", "10"))
 
 cp = ControlPlane()
 
@@ -45,6 +48,7 @@ class IncidentState(TypedDict, total=False):
     plan: dict
     transcript: list[BaseMessage]
     findings: str
+    analyst: dict
     hypothesis: dict
     proposal: dict
     proposal_error: str
@@ -97,10 +101,42 @@ def plan(state: IncidentState) -> IncidentState:
     return {"plan": p.model_dump()}
 
 
+def consult_analyst(state: IncidentState) -> IncidentState:
+    """A2A round trip to the Analyst (Google ADK, separate process). Never fatal: on any failure the
+    Commander continues with its own tools and the trace records why the Analyst was unavailable."""
+    focus = f"Focus: {state['focus']}\n" if state.get("focus") else ""
+    question = prompts.ANALYST_QUESTION.format(
+        trigger=json.dumps(state["trigger"], default=str)[:1500],
+        cycle=state["cycle"],
+        plan=state["plan"]["summary"],
+        focus=focus,
+        ledger=ledger.render(state["ledger"]),
+    )
+    _ev(state, "consult_analyst", "a2a_request", {"cycle": state["cycle"], "question": question})
+    rec = a2a_client.ask(question, incident_id=state["incident_id"], cycle=state["cycle"])
+    _ev(state, "consult_analyst", "a2a_response", {"cycle": state["cycle"], **rec})
+    return {"analyst": rec}
+
+
+def _analyst_block(rec: dict | None) -> str:
+    if not rec or not rec.get("ok"):
+        # error strings never contain reply content (see a2a_client._rejection); still enveloped
+        reason = envelope("a2a:error", (rec or {}).get("error", "not consulted"))
+        return f"(Analyst unavailable. Rely on your own investigation. Reason:\n{reason})"
+    return envelope(f"a2a:{rec['agent']}", rec["findings"])
+
+
 def investigate(state: IncidentState) -> IncidentState:
     steps = "\n".join(f"{i + 1}. {s}" for i, s in enumerate(state["plan"]["steps"]))
     transcript = tool_loop(
-        [_sys(), HumanMessage(prompts.INVESTIGATE.format(plan=f"{state['plan']['summary']}\n{steps}"))],
+        [
+            _sys(),
+            HumanMessage(
+                prompts.INVESTIGATE.format(
+                    plan=f"{state['plan']['summary']}\n{steps}", analyst=_analyst_block(state.get("analyst"))
+                )
+            ),
+        ],
         node="investigate",
         incident_id=state["incident_id"],
     )
@@ -163,24 +199,35 @@ def validate_proposal(a: ProposedAction, hypothesis: dict, led: list[ledger.Ledg
 
 
 def recheck(state: IncidentState) -> IncidentState:
-    """Restraint guardrail: never mutate a system that is healthy right now.
+    """Restraint guardrail: only mutate a system whose fault is confirmed to persist.
 
-    If no service is degraded over the last 10 s, the proposed action is held and replaced by "watch"
+    Samples `degraded_now` (10 s window) RECHECK_SAMPLES times, RECHECK_INTERVAL_S apart. If most samples
+    are clean, the fault is clearing on its own: the proposed action is held and replaced by "watch"
     (action none). verify then decides: if the problem returns, the ledger records that waiting failed and
     the next cycle may act; if it stays healthy, the incident closes as self-resolved.
+    Trade-off: every real remediation waits ~(RECHECK_SAMPLES - 1) * RECHECK_INTERVAL_S seconds longer.
     """
     p = ProposedAction.model_validate(state["proposal"])
     if p.action == "none":
         return {}
-    try:
-        slo = cp.slo()
-    except httpx.HTTPError:
-        return {}  # cannot tell -> do not block a remediation on a monitoring outage
-    if "services" not in slo or slo.get("degraded_now", True):
-        return {}
-    waited = any(e["action_signature"].startswith("none:") for e in state.get("ledger", []))
-    if waited:
+    if any(e["action_signature"].startswith("none:") for e in state.get("ledger", [])):
         return {}  # watching already failed once in this incident; let the action through
+    samples = []
+    for i in range(RECHECK_SAMPLES):
+        if i:
+            time.sleep(RECHECK_INTERVAL_S)
+        try:
+            slo = cp.slo()
+        except httpx.HTTPError:
+            return {}  # cannot tell -> do not block a remediation on a monitoring outage
+        if "services" not in slo:
+            return {}
+        samples.append(bool(slo.get("degraded_now", True)))
+    _ev(state, "recheck", "persistence_check", {"degraded_samples": samples})
+    # Hold only if the fault is mostly gone: a majority of clean samples. One clean window in a
+    # bursty but real fault does not block the fix.
+    if samples.count(False) * 2 <= len(samples):
+        return {}
     held = p.model_copy(
         update={
             "action": "none",
@@ -188,7 +235,7 @@ def recheck(state: IncidentState) -> IncidentState:
             "key": None,
             "value": None,
             "replicas": None,
-            "rationale": f"held {p.signature()}: no service degraded in the last 10 s, watching instead",
+            "rationale": f"held {p.signature()}: fault not persisting (samples {samples}), watching instead",
         }
     )
     _ev(state, "recheck", "restraint", {"held": p.as_request(), "slo": slo.get("services")})
@@ -364,6 +411,7 @@ def build(checkpointer=None):
     for name, fn in [
         ("triage", triage),
         ("plan", plan),
+        ("consult_analyst", consult_analyst),
         ("investigate", investigate),
         ("hypothesize", hypothesize),
         ("propose", propose),
@@ -378,7 +426,8 @@ def build(checkpointer=None):
         g.add_node(name, fn)
     g.add_edge(START, "triage")
     g.add_edge("triage", "plan")
-    g.add_edge("plan", "investigate")
+    g.add_edge("plan", "consult_analyst")
+    g.add_edge("consult_analyst", "investigate")
     g.add_edge("investigate", "hypothesize")
     g.add_edge("hypothesize", "propose")
     g.add_conditional_edges("propose", after_propose, ["recheck", "propose", "escalate"])
