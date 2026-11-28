@@ -14,6 +14,7 @@ from guardrails import allowlist
 from guardrails.output_schema import scrub
 
 MAX_TOOL_CALLS = 10
+LLM_ATTEMPTS = 2  # one retry: a transient provider error or a runaway sample is not a failed incident
 TRACE_RESULT_CHARS = MAX_TOOL_CHARS + 200  # all the model saw, kept in the trace (scrubbed of secrets)
 
 
@@ -32,16 +33,45 @@ def _record(incident_id: str | None, node: str, msg: AIMessage, started: float) 
     )
 
 
+class LLMCallError(ValueError):
+    """A model call failed LLM_ATTEMPTS times: provider error, timeout, runaway generation (Ollama's
+    "token repeat limit"), or output that does not parse. A ValueError, so the nodes that may degrade
+    (retrieval) do, and the others fail the incident cleanly instead of with a raw provider error."""
+
+
+def _attempt(incident_id: str | None, node: str, attempt: int, problem: str) -> None:
+    if incident_id:
+        kind = "llm_retry" if attempt < LLM_ATTEMPTS else "llm_error"
+        db.event(incident_id, node, kind, {"attempt": attempt, "error": problem[:300]})
+
+
+def _invoke(model, messages: list[BaseMessage], *, node: str, incident_id: str | None):
+    problem = ""
+    for attempt in range(1, LLM_ATTEMPTS + 1):
+        started = time.perf_counter()
+        try:
+            out = model.invoke(messages)
+        except Exception as exc:  # any provider failure; the cause is kept for the trace
+            problem = f"{type(exc).__name__}: {exc}"
+            _attempt(incident_id, node, attempt, problem)
+            continue
+        return out, started
+    raise LLMCallError(f"{node}: model call failed {LLM_ATTEMPTS}x: {problem}"[:500])
+
+
 def structured[T: BaseModel](
     schema: type[T], messages: list[BaseMessage], *, node: str, incident_id: str | None
 ) -> T:
     model = langchain_chat_model("commander").with_structured_output(schema, include_raw=True)
-    started = time.perf_counter()
-    out = model.invoke(messages)
-    _record(incident_id, node, out["raw"], started)
-    if out.get("parsing_error") or out.get("parsed") is None:
-        raise ValueError(f"{node}: model output did not match {schema.__name__}: {out.get('parsing_error')}")
-    return out["parsed"]
+    problem = ""
+    for attempt in range(1, LLM_ATTEMPTS + 1):
+        out, started = _invoke(model, messages, node=node, incident_id=incident_id)  # raises LLMCallError
+        _record(incident_id, node, out["raw"], started)
+        if not out.get("parsing_error") and out.get("parsed") is not None:
+            return out["parsed"]
+        problem = f"model output did not match {schema.__name__}: {out.get('parsing_error')}"
+        _attempt(incident_id, node, attempt, problem)
+    raise LLMCallError(f"{node}: {problem}"[:500])
 
 
 def tool_loop(messages: list[BaseMessage], *, node: str, incident_id: str | None) -> list[BaseMessage]:
@@ -54,8 +84,7 @@ def tool_loop(messages: list[BaseMessage], *, node: str, incident_id: str | None
     transcript = list(messages)
     calls = 0
     while True:
-        started = time.perf_counter()
-        ai = model.invoke(transcript)
+        ai, started = _invoke(model, transcript, node=node, incident_id=incident_id)
         _record(incident_id, node, ai, started)
         transcript.append(ai)
         if not ai.tool_calls:
@@ -80,8 +109,9 @@ def tool_loop(messages: list[BaseMessage], *, node: str, incident_id: str | None
             transcript.append(ToolMessage(content=str(result), tool_call_id=tc["id"], name=tc["name"]))
         if calls >= MAX_TOOL_CALLS:
             transcript.append(HumanMessage("Tool budget used. Summarize your findings now."))
-            started = time.perf_counter()
-            final = langchain_chat_model("commander").invoke(transcript)
+            final, started = _invoke(
+                langchain_chat_model("commander"), transcript, node=node, incident_id=incident_id
+            )
             _record(incident_id, node, final, started)
             transcript.append(final)
             return transcript
