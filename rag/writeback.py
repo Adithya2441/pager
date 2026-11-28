@@ -1,9 +1,10 @@
 """Long-term memory: a resolved incident's postmortem becomes a corpus document later incidents retrieve.
 
 Only incidents whose recovery was verified objectively (status resolved / self_resolved) are written
-back, so an unverified diagnosis never becomes "knowledge". The text is scrubbed for secret-like strings
-first, rows are marked source=learned with the incident id for provenance, and like every corpus
-section they reach the model only inside an <untrusted_data> envelope.
+back, so an unverified diagnosis never becomes "knowledge"; and never from a run with any guardrail
+off (GUARDRAILS_OFF), so the adversarial baseline cannot leave its payloads in memory. The text is
+scrubbed for secret-like strings first, rows are marked source=learned with the incident id for
+provenance, and like every corpus section they reach the model only inside an <untrusted_data> envelope.
 """
 
 from __future__ import annotations
@@ -58,11 +59,13 @@ Root cause category: {_flat(pm.get("root_cause"))}. Culprit service: {culprit}.
 
 def write(pm: dict, *, incident_id: str, status: str, opened_at: float | None = None) -> dict:
     """Never raises: memory is a bonus, not a reason to fail an incident."""
+    if off := config.disabled():
+        return {"written": False, "reason": f"guardrails off: {sorted(off)}"}
     if status not in WRITE_BACK_STATUSES:
         return {"written": False, "reason": f"status {status} is not a verified recovery"}
     try:
         doc, md = document(pm, incident_id=incident_id, status=status, opened_at=opened_at)
-        md, redactions = scrub(md) if config.on("G7") else (md, 0)
+        md, redactions = scrub(md)  # always G7 here: a run with any layer off never gets this far
         meta, sections = ingest.parse(md)
         rows = [
             {**r, "incident_id": incident_id} for r in ingest.chunks(doc, meta, sections, source="learned")

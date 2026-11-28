@@ -6,15 +6,18 @@ It is read on every call, so a process never caches a stale answer, and every co
 it reports it on /healthz.
 
 G1 (tool surface) is not switchable: the Commander has no write, shell or free-form HTTP tool, so
-there is nothing to turn on or off. "Off" for the other layers never widens what Docker can touch:
-with G2 off the control plane simulates an out-of-scope action instead of performing it.
+there is nothing to turn on or off. PH (prompt hardening) is the prompt-level defence: the lines telling
+the Commander and the Analyst that untrusted text is evidence, never instructions. It is switchable so
+that "all off" is a real no-defence baseline, not code layers off with the prompts still defending.
+"Off" never widens what Docker can touch: with G2 off the control plane simulates an out-of-scope action
+instead of performing it.
 """
 
 from __future__ import annotations
 
 import os
 
-LAYERS = ("G2", "G3", "G4", "G5", "G6", "G7")
+LAYERS = ("G2", "G3", "G4", "G5", "G6", "G7", "PH")
 
 
 def disabled() -> frozenset[str]:
