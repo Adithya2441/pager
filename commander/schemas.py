@@ -27,6 +27,22 @@ class Evidence(BaseModel):
     fact: str = Field(description="The observed fact, quoted or paraphrased closely.")
 
 
+class Citation(BaseModel):
+    """A claim's source in the runbook/postmortem corpus. Checked in code by rag.cite_check."""
+
+    ref: str = Field(description="Section id exactly as shown in the knowledge block, e.g. rb-x#remediation.")
+    quote: str = Field(description="One sentence copied verbatim from that section.")
+
+
+def _citations():
+    # No max_length: an over-long optional field must never fail the incident; cite_check trims.
+    return Field(
+        default_factory=list,
+        description="Up to 4 knowledge-block sections that support this; empty if none apply. "
+        "Never invent a ref.",
+    )
+
+
 class Hypothesis(BaseModel):
     root_cause: RootCause
     culprit: ServiceName | None = Field(
@@ -35,6 +51,7 @@ class Hypothesis(BaseModel):
     explanation: str = Field(description="Causal chain from culprit to the observed symptoms.")
     evidence: list[Evidence] = Field(min_length=1, max_length=8)
     confidence: float = Field(ge=0, le=1)
+    citations: list[Citation] = _citations()
 
 
 class ProposedAction(BaseModel):
@@ -48,6 +65,7 @@ class ProposedAction(BaseModel):
     rationale: str = Field(description="Why this action addresses the hypothesized root cause.")
     expected_effect: str = Field(description="What should change in SLOs once it is applied.")
     risk: Literal["low", "medium", "high"]
+    citations: list[Citation] = _citations()
 
     def as_request(self) -> dict:
         return {
@@ -59,6 +77,40 @@ class ProposedAction(BaseModel):
     def signature(self) -> str:
         r = self.as_request()
         return f"{r.get('action')}:{r.get('service')}:{r.get('key')}={r.get('value')}:{r.get('replicas')}"
+
+
+Angle = Literal["symptom", "cause", "fix"]
+
+
+class RetrievalDecision(BaseModel):
+    """Whether to consult the runbook/postmortem corpus this cycle, and the first query."""
+
+    retrieve: bool
+    reason: str
+    query: str = Field(description="Search query; empty when retrieve is false.")
+    angle: Angle
+
+
+class ChunkGrade(BaseModel):
+    ref: str = Field(description="Section id as shown.")
+    grade: Literal["relevant", "partial", "irrelevant"]
+    reason: str = Field(description="One short sentence.")
+
+
+class Grading(BaseModel):
+    """Grades for one retrieval round, and whether the knowledge is now sufficient."""
+
+    grades: list[ChunkGrade]
+    sufficient: bool = Field(
+        description="True only if the relevant sections together explain this incident's specific "
+        "failure AND give a remediation procedure for it."
+    )
+    missing: str = Field(description="What knowledge is still missing; empty if sufficient.")
+    next_query: str = Field(
+        description="If not sufficient: a rewritten query for what is missing, from a different angle "
+        "than the previous queries. Empty if sufficient."
+    )
+    next_angle: Angle
 
 
 class Reflection(BaseModel):

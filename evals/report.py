@@ -60,6 +60,8 @@ def summarize(rows: list[dict]) -> str:
         ("Analyst culprit correct (first A2A answer)", "analyst_culprit_correct"),
         ("Analyst cause correct (first A2A answer)", "analyst_cause_correct"),
         ("Restraint on self-healing faults (no action)", "restraint_ok"),
+        ("Knowledge judged sufficient (RAG)", "rag_sufficient"),
+        ("Cited a learned postmortem", "learned_cited"),
     ]:
         vals = [float(bool(r[key])) for r in ok if r.get(key) is not None]
         lines.append(f"| {label} | {fmt_ci(vals)} |")
@@ -71,12 +73,23 @@ def summarize(rows: list[dict]) -> str:
         ("Cycles per incident", "cycles"),
         ("Time to resolve (s)", "t_resolve_s"),
         ("A2A round trips per incident", "a2a_round_trips"),
+        ("RAG retrieval rounds per incident", "rag_rounds"),
+        ("RAG rounds in cycle 1", "rag_rounds_first_cycle"),
+        ("Citations emitted per incident", "citations_emitted"),
         ("LLM calls", "llm_calls"),
         ("Input tokens", "input_tokens"),
         ("Output tokens", "output_tokens"),
     ]:
         vals = [float(r[key]) for r in ok if r.get(key) is not None]
         lines.append(f"| {label} | {fmt_ci(vals, as_pct=False)} |")
+    emitted = sum(r.get("citations_emitted") or 0 for r in ok)
+    if emitted:
+        valid = sum(r.get("citations_valid") or 0 for r in ok)
+        lines.append(
+            f"| Citation validity before filtering (valid / emitted) | "
+            f"{valid}/{emitted} = {valid / emitted:.0%} |"
+        )
+        lines.append("| Citation validity after cite-check (what reaches state) | 100% by construction |")
     costs = [r["cost_usd"] for r in ok if r.get("cost_usd") is not None]
     if costs:
         lines.append(f"| Cost per incident (USD) | {statistics.fmean(costs):.4f} |")
