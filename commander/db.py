@@ -4,8 +4,9 @@ One Postgres holds the LangGraph checkpoints (so an incident survives a Commande
 incident table, an append-only event trace per incident (what the dashboard and eval read), and
 token/latency accounting for every LLM call.
 
-G7: with the layer on, every event and every stored trigger is scrubbed of secret-like strings here,
-in one place, so no caller can forget to (a canary in a log line must not survive in the trace).
+G7: with the layer on, every event, every stored trigger and every closing summary is scrubbed of
+secret-like strings here, in one place, so no caller can forget to (a canary in a log line must not
+survive in the trace, nor in a provider error quoted as a failed incident's summary).
 """
 
 from __future__ import annotations
@@ -66,6 +67,8 @@ ANALYST_GRANTS = "grant insert on llm_calls to analyst; grant usage on sequence 
 
 @lru_cache(maxsize=1)
 def pool() -> ConnectionPool:
+    """A failed setup is not cached (lru_cache), so every caller retries: the half-built pool is closed,
+    or each retry while pager-db is down would leave behind a pool whose workers keep reconnecting."""
     p = ConnectionPool(
         DSN,
         min_size=1,
@@ -73,9 +76,13 @@ def pool() -> ConnectionPool:
         kwargs={"autocommit": True, "prepare_threshold": 0, "row_factory": dict_row},
         open=True,
     )
-    with p.connection() as conn:
-        conn.execute(SCHEMA, prepare=False)  # multi-statement DDL cannot be prepared
-        ensure_analyst_role(conn)
+    try:
+        with p.connection() as conn:
+            conn.execute(SCHEMA, prepare=False)  # multi-statement DDL cannot be prepared
+            ensure_analyst_role(conn)
+    except BaseException:
+        p.close()
+        raise
     return p
 
 
@@ -123,7 +130,7 @@ def open_incidents() -> list[dict]:
 def close_incident(incident_id: str, status: str, **fields) -> None:
     allowed = {"root_cause", "culprit", "summary", "postmortem"}
     sets = ", ".join(f"{k} = %s" for k in fields if k in allowed)
-    values = [v for k, v in fields.items() if k in allowed]
+    values = [_scrubbed(v) for k, v in fields.items() if k in allowed]
     with pool().connection() as conn:
         conn.execute(
             f"update incidents set status = %s, closed_at = %s{', ' + sets if sets else ''} where id = %s",
@@ -131,7 +138,27 @@ def close_incident(incident_id: str, status: str, **fields) -> None:
         )
 
 
+def _is_uuid(incident_id: str) -> bool:
+    """A malformed id is an unknown incident (404), not a Postgres cast error (500)."""
+    try:
+        uuid.UUID(str(incident_id))
+    except ValueError:
+        return False
+    return True
+
+
+def incident_status(incident_id: str) -> str | None:
+    """Just the status, for callers that need nothing else (get_incident loads every event)."""
+    if not _is_uuid(incident_id):
+        return None
+    with pool().connection() as conn:
+        row = conn.execute("select status from incidents where id = %s", (incident_id,)).fetchone()
+    return row["status"] if row else None
+
+
 def get_incident(incident_id: str, after_id: int = 0) -> dict | None:
+    if not _is_uuid(incident_id):
+        return None
     with pool().connection() as conn:
         inc = conn.execute("select * from incidents where id = %s", (incident_id,)).fetchone()
         if inc is None:
