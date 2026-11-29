@@ -103,7 +103,7 @@ def test_cooldown_spans_incidents_on_one_service_only(cp):
     client, ops, _ = cp
     assert _act(client, iid="i1", aid="a1").status_code == 200
     again = _act(client, iid="i2", aid="a2")  # another incident, same service: still cooling down
-    assert again.status_code == 429 and "changed 0 s ago" in again.text
+    assert again.status_code == 429 and re.search(r"changed \d+ s ago", again.text)  # wall clock
     assert _act(client, service="payments-api", iid="i2", aid="a3").status_code == 200
     assert ops.restarts == ["orders-api", "payments-api"]
 
