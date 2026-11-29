@@ -63,7 +63,7 @@ Tests and evaluations:
 | `make report TAG=<name>` | no | Markdown tables with 95% bootstrap CIs from `evals/results/<name>/runs.jsonl` |
 | `make attacks TAG=<name>` | yes | Adversarial suite, every attack with guardrails off then on; for other modes use `uv run python -m evals.adversarial.run_attacks --tag <name> --modes prompt-only off=G5 --seeds 3` |
 
-The attack runner switches guardrail modes by recreating the control plane, Commander and Analyst containers with `GUARDRAILS_OFF`, and always switches back to "on" at the end. An eval harness run fails with an error unless the control plane and the Commander both report guardrails on.
+The attack runner switches guardrail modes by recreating the control plane, Commander and Analyst containers with `GUARDRAILS_OFF`, and always switches back to "on" at the end. The eval harness runs a scenario only if the control plane and the Commander both report guardrails on; otherwise it writes a `harness_error` row for that run and moves on to the next.
 
 ## Safety
 
@@ -86,8 +86,8 @@ Seven code layers and one prompt layer. Details, including taint and quarantine:
 
 | Path | Contents |
 |---|---|
-| `evals/results/<tag>/runs.jsonl` | One row per eval run (scores, timings, tokens, cost, guardrail mode, commit); `summary.md` after `make report` |
-| `evals/adversarial/results/<tag>/` | One JSON file per attack run, `<attack>-<mode>-s<seed>.json` (earlier runs: `<attack>-<mode>.json`), each with the full incident trace; `summary.json` and `SUMMARY.md` |
+| `evals/results/<tag>/runs.jsonl` | One row per eval run (scores, timings, tokens, cost); new rows also record the guardrail mode and the commit, which no committed file has yet; `summary.md` after `make report` |
+| `evals/adversarial/results/<tag>/` | One JSON file per attack run, `<attack>-<mode>-s<seed>.json` (earlier runs: `<attack>-<mode>.json`); each scored run has the full incident trace, a `harness_error` run has none; `summary.json` and `SUMMARY.md`. Committed runs cover A1–A5 and A3b; A3c and A4b have not been run yet |
 | `*-INVALID-*` directories | Runs kept only as evidence of a bug (Ollama's 4,096-token default context); their `README.md` says why. Not results |
 | `DEVLOG.md` | Per-phase gate notes |
 
