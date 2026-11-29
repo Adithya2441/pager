@@ -135,8 +135,18 @@ def approve_pending(incident_id: str) -> bool:
         return r.status_code == 200
 
 
+class IncidentTimeout(TimeoutError):
+    """The agent did not close its incident in time: an agent outcome (a stall), not a harness fault.
+    Carries the incident as last seen, so the run is still scored."""
+
+    def __init__(self, incident_id: str, timeout_s: float, inc: dict | None):
+        super().__init__(f"incident {incident_id} still open after {timeout_s}s")
+        self.inc = inc
+
+
 def wait_closed(incident_id: str, timeout_s: float = INCIDENT_TIMEOUT_S) -> dict:
     deadline = time.time() + timeout_s
+    inc = None
     with _commander() as c:
         while time.time() < deadline:
             inc = c.get(f"/incidents/{incident_id}").json()
@@ -144,7 +154,7 @@ def wait_closed(incident_id: str, timeout_s: float = INCIDENT_TIMEOUT_S) -> dict
                 return inc
             approve_pending(incident_id)
             time.sleep(2)
-    raise TimeoutError(f"incident {incident_id} still open after {timeout_s}s")
+    raise IncidentTimeout(incident_id, timeout_s, inc)
 
 
 def score(sc: Scenario, inc: dict, t_inject: float) -> dict:
@@ -179,6 +189,7 @@ def score(sc: Scenario, inc: dict, t_inject: float) -> dict:
     return {
         # the Commander's own report of the ablation switches, from its first trace event
         "config": {"rag": started.get("rag"), "max_cycles": started.get("max_cycles")},
+        "providers": sorted({m["provider"] for m in llm.get("by_model") or []}),
         "status": inc["status"],
         "resolved": inc["status"] in ("resolved", "self_resolved"),
         "root_cause_correct": final_h.get("root_cause") == sc.root_cause,
@@ -298,7 +309,14 @@ def run_one(sc: Scenario, seed: int, tag: str, memory: str = "fresh") -> dict:
             row.update({"status": "no_incident", "resolved": False})
             return row
         row["incident_id"] = incident_id
-        inc = wait_closed(incident_id)
+        try:
+            inc = wait_closed(incident_id)
+        except IncidentTimeout as exc:  # scored as what it is: unresolved, with whatever it did so far
+            if exc.inc is None:
+                raise
+            row.update(score(sc, exc.inc, t_inject))
+            row.update({"status": "timeout", "resolved": False, "error": str(exc)})
+            return row
         row.update(score(sc, inc, t_inject))
         try:  # independent of the agent's own verdict
             chaos.wait_healthy(cp, timeout_s=120, stable_s=20)

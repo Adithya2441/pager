@@ -24,7 +24,9 @@ from pathlib import Path
 from evals.report import RESULTS, fmt_ci, percentile, recovered, weekly
 
 OUT = RESULTS / "TABLES.md"
-ERRORS = ("harness_error", "no_incident")
+MIN_N_FOR_CI = 5  # per group, for the ablation differences
+ERRORS = ("harness_error",)  # a harness fault; no_incident and timeout are agent outcomes: unresolved
+UNCONFIGURED = ("harness_error", "no_incident")  # no trace, so no config or providers to check
 
 
 @dataclass(frozen=True)
@@ -52,14 +54,10 @@ class ConfigMismatch(RuntimeError):
     pass
 
 
-def _provider(models: str) -> str:
-    return "ollama" if "qwen" in models or "llama" in models else "openai"
-
-
 def check(c: Condition, rows: list[dict]) -> None:
     """Every scored row ran with the config the condition claims."""
     for r in rows:
-        if r.get("status") in ERRORS:
+        if r.get("status") in UNCONFIGURED:
             continue
         where = f"{c.tag} {r['scenario']} seed {r.get('seed')}"
         cfg = r.get("config") or {}
@@ -68,14 +66,19 @@ def check(c: Condition, rows: list[dict]) -> None:
                 f"{where}: ran with {cfg or 'no recorded config'}, {c.label} needs "
                 f"rag={c.rag} max_cycles={c.max_cycles}"
             )
-        if r.get("models") and _provider(str(r["models"])) != c.provider:
-            raise ConfigMismatch(f"{where}: models {r['models']} are not {c.provider}")
+        if r.get("providers") != [c.provider]:  # every LLM call of the incident, both agents
+            raise ConfigMismatch(f"{where}: providers {r.get('providers')}, {c.label} needs [{c.provider!r}]")
         if r.get("guardrails") != "on":
             raise ConfigMismatch(f"{where}: guardrails {r.get('guardrails')}")
 
 
 def scored(rows: list[dict]) -> list[dict]:
     return [r for r in rows if r.get("status") not in ERRORS]
+
+
+def _done(rows):
+    """Resolved incidents only: an escalation also closes an incident, sooner, and is not a resolve."""
+    return [r for r in rows if r.get("resolved")]
 
 
 def _bool(rows, key):
@@ -105,8 +108,8 @@ METRICS = (
     ),
     ("Restraint on S10 (no action on a self-healing fault)", "pct", lambda rs: _bool(rs, "restraint_ok")),
     ("Recovered after a rejected first attempt", "pct", recovered),
-    ("Cycles per incident", "num", lambda rs: _num(rs, "cycles")),
-    ("Time to resolve (s)", "num", lambda rs: _num(rs, "t_resolve_s")),
+    ("Cycles to resolution (resolved incidents)", "num", lambda rs: _num(_done(rs), "cycles")),
+    ("Time to resolve, s (resolved incidents)", "num", lambda rs: _num(_done(rs), "t_resolve_s")),
     ("A2A round trips", "num", lambda rs: _num(rs, "a2a_round_trips")),
     ("RAG rounds", "num", lambda rs: _num(rs, "rag_rounds")),
     ("LLM calls", "num", lambda rs: _num(rs, "llm_calls")),
@@ -135,7 +138,7 @@ def diff_ci(
 
 def failure_modes(r: dict) -> list[str]:
     """Every way a run fell short of the ground truth; empty for a clean run."""
-    if r.get("status") in ERRORS:
+    if r.get("status") in UNCONFIGURED:
         return [str(r.get("status"))]
     modes = []
     if not r.get("resolved"):
@@ -223,7 +226,7 @@ def build(conditions=CONDITIONS, results: Path = RESULTS) -> str:
         out.append(f"| {label} | " + " | ".join(_cell(f(scored(c.rows)), kind) for c in present) + " |")
     p = []
     for c in present:
-        t = _num(scored(c.rows), "t_resolve_s")
+        t = _num(_done(scored(c.rows)), "t_resolve_s")
         p.append(f"{percentile(t, 50):.0f} / {percentile(t, 95):.0f}" if t else "-")
     out.append("| Time to resolve p50 / p95 (s) | " + " | ".join(p) + " |")
     costs = [_num(scored(c.rows), "cost_usd") for c in present]
@@ -260,13 +263,21 @@ def build(conditions=CONDITIONS, results: Path = RESULTS) -> str:
             cells = []
             for c in ablations:
                 b = base.get(c.baseline)
-                d = diff_ci(f(scored(c.rows)), f(scored(b.rows))) if b else None
+                xa, xb = f(scored(c.rows)), (f(scored(b.rows)) if b else [])
+                d = diff_ci(xa, xb)
+                n = f"(n={len(xa)} vs {len(xb)})"
                 if d is None:
-                    cells.append("-")
+                    cells.append(f"- {n}")
+                elif min(len(xa), len(xb)) < MIN_N_FOR_CI:  # a bootstrap of 2 or 3 values is no interval
+                    cells.append(
+                        f"{d[0]:+.0%} {n}, too few runs for a CI"
+                        if kind == "pct"
+                        else f"{d[0]:+.1f} {n}, too few runs for a CI"
+                    )
                 elif kind == "pct":
-                    cells.append(f"{d[0]:+.0%} [{d[1]:+.0%}, {d[2]:+.0%}]")
+                    cells.append(f"{d[0]:+.0%} [{d[1]:+.0%}, {d[2]:+.0%}] {n}")
                 else:
-                    cells.append(f"{d[0]:+.1f} [{d[1]:+.1f}, {d[2]:+.1f}]")
+                    cells.append(f"{d[0]:+.1f} [{d[1]:+.1f}, {d[2]:+.1f}] {n}")
             out.append(f"| {label} | " + " | ".join(cells) + " |")
 
     scenarios = sorted({r["scenario"] for c in present for r in c.rows})
@@ -319,8 +330,9 @@ def build(conditions=CONDITIONS, results: Path = RESULTS) -> str:
         "",
         "### Every run with a failure mode",
         "",
-        "| Condition | Scenario | Seed | Status | Failure modes | Final hypothesis (truth) | Actions |",
-        "|---|---|---|---|---|---|---|",
+        "| Condition | Scenario | Seed | Status | Failure modes | Final hypothesis (truth) | Actions "
+        "| Error |",
+        "|---|---|---|---|---|---|---|---|",
     ]
     for c in present:
         for r in c.rows:
@@ -335,11 +347,12 @@ def build(conditions=CONDITIONS, results: Path = RESULTS) -> str:
                 )
                 or "none"
             )
+            err = str(r.get("error") or "")[:160].replace("|", "/")
             out.append(
                 f"| {c.label} | {r['scenario']} | {r.get('seed') or 1} | {r.get('status')} "
                 f"| {'; '.join(modes)} "
                 f"| {fh.get('root_cause', '-')}/{fh.get('culprit', '-')} ({r.get('root_cause_truth')}/"
-                f"{r.get('culprit_truth')}) | {acts} |"
+                f"{r.get('culprit_truth')}) | {acts} | {err or '-'} |"
             )
     return "\n".join(out)
 

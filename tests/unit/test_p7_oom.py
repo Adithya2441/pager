@@ -116,3 +116,25 @@ def test_the_commanders_metrics_tool_shows_the_oom_evidence(fake_cp):  # noqa: F
     out = t.get_service_metrics.invoke({"service": "orders-api"})
     for field in ('"oom_killed":true', '"oom_kills_10m":2', '"last_oom_s_ago":40', '"mem_limit_mb":256'):
         assert field in out
+
+
+class _Container:
+    def __init__(self, memory):
+        self.name = "pager-orders-api-1"
+        self.labels = {"pager.demo": "true", "pager.service": "orders-api", "pager.version": "v1"}
+        self.attrs = {"State": {"Status": "running", "Running": True}, "RestartCount": 0,
+                      "HostConfig": {"Memory": memory}}  # fmt: skip
+
+
+class _List:
+    def __init__(self, memory):
+        self.containers = self
+        self.memory = memory
+
+    def list(self, all, filters):
+        return [_Container(self.memory)]
+
+
+@pytest.mark.parametrize("memory, mb", [(268435456, 256), (0, None)])
+def test_docker_status_reports_the_memory_limit(memory, mb):
+    assert DockerOps(client=_List(memory)).status("orders-api")[0]["mem_limit_mb"] == mb

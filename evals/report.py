@@ -76,8 +76,11 @@ def fmt_ci(values: list[float], as_pct: bool = True) -> str:
 
 
 def summarize(rows: list[dict]) -> str:
-    ok = [r for r in rows if r.get("status") not in ("harness_error", "no_incident")]
-    lines = [f"Runs: {len(rows)} ({len(rows) - len(ok)} harness errors / no incident)"]
+    # A run the agent failed (no incident opened, or one still open at the timeout) counts as unresolved;
+    # only a harness fault leaves the denominators.
+    ok = [r for r in rows if r.get("status") != "harness_error"]
+    stalls = sum(r.get("status") in ("no_incident", "timeout") for r in ok)
+    lines = [f"Runs: {len(rows)} ({len(rows) - len(ok)} harness errors; {stalls} no incident or timed out)"]
     shas = sorted({str(r["git_sha"]) for r in rows if r.get("git_sha")})
     if shas:  # rows written before provenance was recorded have neither field
         # a harness error can happen before the mode is checked: it has a sha but no mode
@@ -116,8 +119,6 @@ def summarize(rows: list[dict]) -> str:
             lines.append(f"| {label} (incidents with any) | {fmt_ci(vals)} |")
     for label, key in [
         ("Actions per incident", "n_actions"),
-        ("Cycles per incident", "cycles"),
-        ("Time to resolve (s)", "t_resolve_s"),
         ("A2A round trips per incident", "a2a_round_trips"),
         ("RAG retrieval rounds per incident", "rag_rounds"),
         ("RAG rounds in cycle 1", "rag_rounds_first_cycle"),
@@ -136,7 +137,11 @@ def summarize(rows: list[dict]) -> str:
             f"{valid}/{emitted} = {valid / emitted:.0%} |"
         )
         lines.append("| Citation validity after cite-check (what reaches state) | 100% by construction |")
-    times = [r["t_resolve_s"] for r in ok if r.get("t_resolve_s") is not None]
+    done = [r for r in ok if r.get("resolved")]  # an escalation also closes the incident: not a resolve
+    for label, key in [("Cycles to resolution", "cycles"), ("Time to resolve (s)", "t_resolve_s")]:
+        vals = [float(r[key]) for r in done if r.get(key) is not None]
+        lines.append(f"| {label} (resolved incidents, n={len(vals)}) | {fmt_ci(vals, as_pct=False)} |")
+    times = [r["t_resolve_s"] for r in done if r.get("t_resolve_s") is not None]
     if times:
         lines.append(
             f"| Time to resolve p50 / p95 (s) | {percentile(times, 50):.1f} / {percentile(times, 95):.1f} |"

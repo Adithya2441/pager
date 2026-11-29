@@ -35,6 +35,7 @@ def _row(scenario="S01", seed=1, *, resolved=True, rc=True, cfg=OPENAI, models="
         "cost_usd": 0.005,
         "llm_calls": 10,
         "models": models,
+        "providers": ["openai"],
         "config": cfg,
         "guardrails": "on",
         "git_sha": "abc1234",
@@ -64,10 +65,25 @@ def test_recovery_counts_only_incidents_whose_first_attempt_was_rejected():
 
 
 def test_the_summary_states_config_percentiles_and_weekly_cost():
-    md = report.summarize([_row(t_resolve_s=t) for t in (100, 120, 400)])
+    md = report.summarize(
+        [_row(t_resolve_s=t) for t in (100, 120, 400)] + [_row(resolved=False, t_resolve_s=5)]
+    )
     assert "Config: models: gpt-6-luna; RAG: on; max cycles: 3" in md
-    assert "| Time to resolve p50 / p95 (s) | 120.0 / 400.0 |" in md
+    assert "| Time to resolve p50 / p95 (s) | 120.0 / 400.0 |" in md  # the 5 s escalation is no resolve
+    assert "| Time to resolve (s) (resolved incidents, n=3) |" in md
     assert "| Cost per week at 20 incidents/day (USD) | 0.70 |" in md  # 0.005 * 20 * 7
+
+
+def test_a_run_the_agent_failed_counts_as_unresolved_a_harness_fault_does_not():
+    rows = [
+        _row(),
+        {"scenario": "S02", "status": "no_incident", "resolved": False},
+        _row("S03", status="timeout", resolved=False),
+        {"scenario": "S04", "status": "harness_error"},
+    ]
+    md = report.summarize(rows)
+    assert "Runs: 4 (1 harness errors; 2 no incident or timed out)" in md
+    assert "| Resolved (agent verdict) | 33% [" in md
 
 
 # --- tables.py ------------------------------------------------------------------------------------
@@ -81,7 +97,8 @@ RAG_OFF = Condition("RAG off", "rag-off", "openai", rag=False, baseline="base")
     [
         (RAG_OFF, _row(), "rag=False"),  # the ablation ran with RAG on
         (BASE, _row(cfg=None), "no recorded config"),
-        (BASE, _row(models="qwen3:14b"), "are not openai"),
+        (BASE, _row(providers=["ollama", "openai"]), "providers \\['ollama', 'openai'\\]"),  # mixed agents
+        (BASE, _row(providers=None), "providers None"),
         (BASE, _row(guardrails="PARTIAL"), "guardrails PARTIAL"),
     ],
 )
@@ -111,7 +128,7 @@ def test_tables_compare_conditions_and_list_every_failure(tmp_path):
     _write(tmp_path, "rag-off", off)
     md = tables.build((BASE, RAG_OFF), results=tmp_path)
     assert "| Resolved (agent verdict) | 100% [100%, 100%] (n=6) | 75% [" in md
-    assert "| Resolved (agent verdict) | -25% [" in md  # the ablation's difference from its baseline
+    assert "| Resolved (agent verdict) | -25% (n=4 vs 6), too few runs for a CI |" in md
     assert "| S02 | 3/3, 3/3 | 1/2, 2/2 |" in md
     assert "| wrong root cause | 0/6 | 1/4 |" in md and "| ineffective action | 0/6 | 1/4 |" in md
     assert "| **clean run** | 6/6 | 2/4 |" in md
@@ -123,3 +140,37 @@ def test_the_real_conditions_name_distinct_tags_and_valid_baselines():
     assert len(tags) == len(set(tags))
     assert all(c.baseline in tags for c in tables.CONDITIONS if c.baseline)
     assert {(c.rag, c.max_cycles) for c in tables.CONDITIONS if c.baseline} == {(False, 3), (True, 1)}
+
+
+def test_timeouts_and_missed_detections_are_failures_in_the_tables(tmp_path):
+    rows = [_row(), _row("S02", status="timeout", resolved=False, error="incident x still open after 900s"),
+            {"scenario": "S03", "seed": 1, "status": "no_incident", "resolved": False}]  # fmt: skip
+    _write(tmp_path, "base", rows)
+    md = tables.build((BASE,), results=tmp_path)
+    assert "| Resolved (agent verdict) | 33% [" in md and "(n=3)" in md
+    assert "| OpenAI | S02 | 1 | timeout | not resolved (timeout) |" in md and "still open after 900s |" in md
+    assert "| no_incident | 1/3 |" in md
+
+
+def test_time_and_cycles_count_resolved_incidents_only(tmp_path):
+    _write(
+        tmp_path, "base", [_row(t_resolve_s=300.0, cycles=2), _row("S02", resolved=False, t_resolve_s=10.0)]
+    )
+    md = tables.build((BASE,), results=tmp_path)
+    assert "| Time to resolve, s (resolved incidents) | 300.0 (n=1) |" in md
+    assert "| Cycles to resolution (resolved incidents) | 2.0 (n=1) |" in md
+
+
+def test_small_ablation_groups_show_n_and_no_interval(tmp_path):
+    _write(tmp_path, "base", [_row(seed=s) for s in (1, 2, 3)])
+    _write(tmp_path, "rag-off", [_row(seed=s, cfg={"rag": False, "max_cycles": 3}) for s in (1, 2)])
+    md = tables.build((BASE, RAG_OFF), results=tmp_path)
+    assert "| Resolved (agent verdict) | +0% (n=2 vs 3), too few runs for a CI |" in md
+
+
+def test_ablation_groups_of_five_get_an_interval(tmp_path):
+    _write(tmp_path, "base", [_row(seed=s) for s in range(1, 7)])
+    off = [_row(seed=s, cfg={"rag": False, "max_cycles": 3}, resolved=s > 1) for s in range(1, 6)]
+    _write(tmp_path, "rag-off", off)
+    md = tables.build((BASE, RAG_OFF), results=tmp_path)
+    assert "| Resolved (agent verdict) | -20% [" in md and "] (n=5 vs 6) |" in md
