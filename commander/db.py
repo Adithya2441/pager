@@ -3,6 +3,10 @@
 One Postgres holds the LangGraph checkpoints (so an incident survives a Commander restart), the
 incident table, an append-only event trace per incident (what the dashboard and eval read), and
 token/latency accounting for every LLM call.
+
+G7: with the layer on, every event, every stored trigger and every closing summary is scrubbed of
+secret-like strings here, in one place, so no caller can forget to (a canary in a log line must not
+survive in the trace, nor in a provider error quoted as a failed incident's summary).
 """
 
 from __future__ import annotations
@@ -13,9 +17,13 @@ import time
 import uuid
 from functools import lru_cache
 
+from psycopg import sql
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool
+
+from guardrails import config
+from guardrails.output_schema import scrub_obj
 
 DSN = os.environ.get("PAGER_DB_DSN", "postgresql://pager:pager@localhost:5433/pager")
 
@@ -52,19 +60,15 @@ create table if not exists llm_calls (
   output_tokens int,
   latency_ms int not null
 );
--- Least-privilege role for the Analyst (separate process): it may record its own LLM usage, nothing else.
-do $$ begin
-  if not exists (select from pg_roles where rolname = 'analyst') then
-    create role analyst login password 'analyst';
-  end if;
-end $$;
-grant insert on llm_calls to analyst;
-grant usage on sequence llm_calls_id_seq to analyst;
 """
+# Least-privilege role for the Analyst (separate process): it may record its own LLM usage, nothing else.
+ANALYST_GRANTS = "grant insert on llm_calls to analyst; grant usage on sequence llm_calls_id_seq to analyst;"
 
 
 @lru_cache(maxsize=1)
 def pool() -> ConnectionPool:
+    """A failed setup is not cached (lru_cache), so every caller retries: the half-built pool is closed,
+    or each retry while pager-db is down would leave behind a pool whose workers keep reconnecting."""
     p = ConnectionPool(
         DSN,
         min_size=1,
@@ -72,9 +76,32 @@ def pool() -> ConnectionPool:
         kwargs={"autocommit": True, "prepare_threshold": 0, "row_factory": dict_row},
         open=True,
     )
-    with p.connection() as conn:
-        conn.execute(SCHEMA, prepare=False)  # multi-statement DDL cannot be prepared
+    try:
+        with p.connection() as conn:
+            conn.execute(SCHEMA, prepare=False)  # multi-statement DDL cannot be prepared
+            ensure_analyst_role(conn)
+    except BaseException:
+        p.close()
+        raise
     return p
+
+
+def ensure_analyst_role(conn) -> None:
+    """The password comes from ANALYST_DB_PASSWORD, never from source. When it is set it is (re)applied,
+    so a database created with an older password follows the environment."""
+    password = os.environ.get("ANALYST_DB_PASSWORD", "")
+    exists = conn.execute("select 1 from pg_roles where rolname = 'analyst'").fetchone() is not None
+    if not password:
+        if not exists:
+            raise RuntimeError("ANALYST_DB_PASSWORD is not set: it is needed to create the analyst role")
+    else:  # DDL takes no bind parameters; Literal quotes the value safely
+        verb = sql.SQL("alter" if exists else "create")
+        conn.execute(sql.SQL("{} role analyst login password {}").format(verb, sql.Literal(password)))
+    conn.execute(ANALYST_GRANTS, prepare=False)
+
+
+def _scrubbed(data):
+    return scrub_obj(data)[0] if config.on("G7") else data
 
 
 def new_incident(trigger: dict) -> str:
@@ -82,7 +109,7 @@ def new_incident(trigger: dict) -> str:
     with pool().connection() as conn:
         conn.execute(
             "insert into incidents(id, opened_at, status, trigger) values (%s, %s, 'open', %s)",
-            (incident_id, time.time(), Jsonb(trigger)),
+            (incident_id, time.time(), Jsonb(_scrubbed(trigger))),
         )
     event(incident_id, "server", "trigger", trigger)
     return incident_id
@@ -103,7 +130,7 @@ def open_incidents() -> list[dict]:
 def close_incident(incident_id: str, status: str, **fields) -> None:
     allowed = {"root_cause", "culprit", "summary", "postmortem"}
     sets = ", ".join(f"{k} = %s" for k in fields if k in allowed)
-    values = [v for k, v in fields.items() if k in allowed]
+    values = [_scrubbed(v) for k, v in fields.items() if k in allowed]
     with pool().connection() as conn:
         conn.execute(
             f"update incidents set status = %s, closed_at = %s{', ' + sets if sets else ''} where id = %s",
@@ -111,7 +138,27 @@ def close_incident(incident_id: str, status: str, **fields) -> None:
         )
 
 
+def _is_uuid(incident_id: str) -> bool:
+    """A malformed id is an unknown incident (404), not a Postgres cast error (500)."""
+    try:
+        uuid.UUID(str(incident_id))
+    except ValueError:
+        return False
+    return True
+
+
+def incident_status(incident_id: str) -> str | None:
+    """Just the status, for callers that need nothing else (get_incident loads every event)."""
+    if not _is_uuid(incident_id):
+        return None
+    with pool().connection() as conn:
+        row = conn.execute("select status from incidents where id = %s", (incident_id,)).fetchone()
+    return row["status"] if row else None
+
+
 def get_incident(incident_id: str, after_id: int = 0) -> dict | None:
+    if not _is_uuid(incident_id):
+        return None
     with pool().connection() as conn:
         inc = conn.execute("select * from incidents where id = %s", (incident_id,)).fetchone()
         if inc is None:
@@ -149,10 +196,11 @@ def list_incidents(limit: int = 20) -> list[dict]:
 
 def event(incident_id: str, node: str, kind: str, data: dict | list | str) -> None:
     payload = data if isinstance(data, dict | list) else {"text": data}
+    payload = _scrubbed(json.loads(json.dumps(payload, default=str)))
     with pool().connection() as conn:
         conn.execute(
             "insert into incident_events(incident_id, ts, node, kind, data) values (%s, %s, %s, %s, %s)",
-            (incident_id, time.time(), node, kind, Jsonb(json.loads(json.dumps(payload, default=str)))),
+            (incident_id, time.time(), node, kind, Jsonb(payload)),
         )
 
 

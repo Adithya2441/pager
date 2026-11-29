@@ -18,8 +18,10 @@ from control_plane import scope
 from control_plane.specs import DEMO_LABEL, IMAGE, NETWORK, SERVICE_LABEL, SERVICES, ServiceDef
 from control_plane.state import Revision
 
-# Env shared by every demo container; secrets come from the control plane's own environment.
-_SHARED_ENV_KEYS = ("CHAOS_TOKEN", "DEMO_SECRET_SEED")
+# Env shared by every demo container; secrets come from the control plane's own environment. Never
+# CHAOS_TOKEN: the demo workloads write the logs the agent reads (untrusted), so they get only their own
+# hook token, which opens their /_chaos endpoints and nothing on the control plane.
+_SHARED_ENV_KEYS = ("DEMO_CHAOS_TOKEN", "DEMO_SECRET_SEED")
 
 
 class DockerOps:

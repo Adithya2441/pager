@@ -376,3 +376,10 @@ def test_analyst_outage_degrades_gracefully(monkeypatch):
     prompt = seen["msgs"][-1].content
     assert "Analyst unavailable" in prompt
     assert '<untrusted_data source="a2a:error">' in prompt and "ConnectError: refused" in prompt
+
+
+def test_missing_target_refusal_says_how_to_fix_it():
+    """qwen3 proposed `restart` with no service twice in a row; the refusal now names the field and
+    the valid targets, so the retry has something to act on."""
+    refusal = graph.validate_proposal(_action(action="restart", service=None), {"root_cause": "x"}, [])
+    assert "`service` field" in refusal and "payments-api" in refusal
