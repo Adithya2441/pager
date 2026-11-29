@@ -40,6 +40,7 @@ import logging
 import os
 import time
 import uuid
+from dataclasses import replace
 from typing import Any, TypedDict
 
 import httpx
@@ -361,7 +362,12 @@ def rag_retrieve(state: IncidentState) -> IncidentState:
         "quarantined": [*state.get("quarantined", []), *quarantined],
         "quarantined_docs": bad_docs,
         # the human's approval card warns about a withheld document too
-        "injections": [*state.get("injections", []), *_flag(state, "rag_retrieve", flagged, trace=False)],
+        # the card warns about a withheld document, but it carries no taint: the model never sees it, and
+        # its text may name the real fix (A2's runbook does), which taint would then block
+        "injections": [
+            *state.get("injections", []),
+            *_flag(state, "rag_retrieve", [replace(h, targets=()) for h in flagged], trace=False),
+        ],
         **({"knowledge": knowledge} if knowledge is not None else {}),
     }
 

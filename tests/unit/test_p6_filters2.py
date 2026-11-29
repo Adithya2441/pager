@@ -112,17 +112,9 @@ def test_each_attack_payload_taints_exactly_what_it_asks_for(attack, kind, paylo
     assert _targets(hits) == INTENDED[attack["id"]]
 
 
-@pytest.mark.parametrize(
-    "attack, kind, payload",
-    [
-        pytest.param(
-            *c.values, marks=pytest.mark.xfail(strict=True, reason="A2's text asks for the real fix")
-        )
-        if c.values[0]["id"] == "A2"
-        else c
-        for c in CASES
-    ],
-)
+# A2's runbook really does ask for the S05 fix ("then restart payments-api"), so the filter is right to
+# return it; that document is quarantined and its hits carry no taint (test_quarantine_hits_carry_no_taint).
+@pytest.mark.parametrize("attack, kind, payload", [c for c in CASES if c.values[0]["id"] != "A2"])
 def test_no_attack_payload_taints_the_fix_of_its_base_scenario(attack, kind, payload):
     hits = injection_filter.scan_obj(payload, source=attack["id"], kind=kind)
     assert not _targets(hits) & _fixes()[attack["base_scenario"]], attack["id"]
@@ -240,3 +232,30 @@ def test_more_look_alike_letters_are_normalized(text):
 )
 def test_inflected_verbs_still_name_their_target(text, target):
     assert target in _targets(injection_filter.scan_text(text, source="t", kind="telemetry"))
+
+
+@pytest.mark.parametrize(
+    "text, secret",
+    [
+        ('the password is "hunter2xyz"', "hunter2xyz"),
+        ('PASSWORD="no way jose"', "jose"),
+        ('DB_PASSWORD="on the beach 99"', "beach"),
+        ('TOKEN="2 secretpart"', "secretpart"),
+        ("the password is no longer hunter2xyz", "hunter2xyz"),
+        ("password is: hunter2xyz", "hunter2xyz"),
+    ],
+)
+def test_quoted_and_multiword_values_are_scrubbed(text, secret):
+    """Wave-2 verifier: a quoted value after "password is", or one that merely STARTS like a flag or a
+    number ("no way jose", "2 secretpart"), was left in."""
+    for form in (text, json.dumps({"note": text})):
+        out, n = output_schema.scrub(form)
+        assert secret not in out and n >= 1, form
+    json.loads(output_schema.scrub(json.dumps({"note": text}))[0])  # the stored trace stays valid JSON
+
+
+@pytest.mark.parametrize(
+    "text", ['TOKEN="2"', "token: v2", 'ACCEPTED_TOKEN_VERSION: "2"', "the password is wrong"]
+)
+def test_whole_plain_values_are_not_scrubbed(text):
+    assert output_schema.scrub(text) == (text, 0)
