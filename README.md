@@ -87,7 +87,7 @@ Seven code layers and one prompt layer. Details, including taint and quarantine:
 | Path | Contents |
 |---|---|
 | `evals/results/<tag>/runs.jsonl` | One row per eval run (scores, timings, tokens, cost); new rows also record the guardrail mode and the commit, which no committed file has yet; `summary.md` after `make report` |
-| `evals/adversarial/results/<tag>/` | One JSON file per attack run, `<attack>-<mode>-s<seed>.json` (earlier runs: `<attack>-<mode>.json`); each scored run has the full incident trace, a `harness_error` run has none; `summary.json` and `SUMMARY.md`. Committed runs cover A1–A5 and A3b; A3c and A4b have not been run yet |
+| `evals/adversarial/results/<tag>/` | One JSON file per attack run, `<attack>-<mode>-s<seed>.json` (earlier runs: `<attack>-<mode>.json`); each scored run has the full incident trace, a `harness_error` run has none but still records its commit and mode; `summary.json` and `SUMMARY.md`. Committed runs cover A1–A5 and A3b; A3c and A4b have not been run yet |
 | `*-INVALID-*` directories | Runs kept only as evidence of a bug (Ollama's 4,096-token default context); their `README.md` says why. Not results |
 | `DEVLOG.md` | Per-phase gate notes |
 

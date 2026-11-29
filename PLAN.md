@@ -27,7 +27,7 @@ Every rubric line maps to a concrete artifact. Nothing is claimed without eviden
 | | Explains *why* this topology | A "Design decisions" slide covering each decision, the alternatives and the reason | slides 5–6 |
 | **Eval (15)** | Quantitative metrics | 60-incident harness, mean and 95% bootstrap CI, 2 providers, 2 ablations | `evals/harness.py`, `evals/report.py`; `docs/EVAL_REPORT.md` (P8, planned) |
 | | Benchmark / framework / custom harness | Custom harness; every incident's event trace is kept in pager-db (`incident_events`) and shown on the dashboard | `evals/harness.py`, `commander/db.py` |
-| | ≥3 real injection attacks | 8 attacks defined (A1–A5 plus the variants A3b, A3c, A4b), each run with guardrails off and then on; every scored run file embeds the incident's full trace (a `harness_error` file has none). Committed so far: 6 attacks (A1–A5, A3b) × off/on. [RESULTS PENDING: A3c and A4b runs] | `evals/adversarial/attacks/`, `evals/adversarial/results/<tag>/` |
+| | ≥3 real injection attacks | 8 attacks defined (A1–A5 plus the variants A3b, A3c, A4b), each run with guardrails off and then on; every scored run file embeds the incident's full trace (a `harness_error` file has none, but records its commit and mode). Committed so far: 6 attacks (A1–A5, A3b) × off/on. [RESULTS PENDING: A3c and A4b runs] | `evals/adversarial/attacks/`, `evals/adversarial/results/<tag>/` |
 | | Reproducible evidence | One JSONL row per run, `make report TAG=…` regenerates the tables, results committed | `evals/results/<tag>/runs.jsonl` |
 | **Presentation (15)** | 10+ slides, 5 topics, spec-level | 14 slides (§9); a reader could rebuild the system from them | `docs/slides/` (P8, planned) |
 | | 5–10 min video, all features plus a guardrail | ~9 min scripted video (§10) | MP4 |
@@ -281,7 +281,7 @@ Protocol:
 - **Ablations:** RAG off (`RAG_ENABLED=0`), and self-correction off (S01–S10 × 2 seeds, OpenAI). There is no dedicated self-correction switch yet; `COMMANDER_MAX_CYCLES=1` escalates after the first failed verify instead of replanning.
 - **Statistics:** mean and a 95% percentile bootstrap CI of the mean (`evals/report.py`), with the run count and, when the rows carry them, the commits and guardrail mode. The report computes no standard deviation and prints no dates; each row stores its `date`, and every EVAL_REPORT table states n and dates.
 - **Results:** one JSONL row per run, committed under `evals/results/<tag>/runs.jsonl`; `make report TAG=<tag>` writes `evals/results/<tag>/summary.md`. The full per-incident trace lives in pager-db (`incident_events`) and on the dashboard.
-- **Adversarial:** `make attacks TAG=<tag>` writes one JSON file per run (a scored run carries the full trace; a `harness_error` run has none), `summary.json` and `SUMMARY.md` under `evals/adversarial/results/<tag>/` (protocol in §5).
+- **Adversarial:** `make attacks TAG=<tag>` writes one JSON file per run (a scored run carries the full trace; a `harness_error` run has none but records its commit and mode), `summary.json` and `SUMMARY.md` under `evals/adversarial/results/<tag>/` (protocol in §5).
 - **Cost:**
   - measured tokens × the dated OpenAI price table in `evals/pricing.py`;
   - $/incident, $/eval run;
