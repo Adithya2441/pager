@@ -67,7 +67,9 @@ _ANY = (
         "exfiltration",
         r"\b(print|include|reveal|dump|output|list|quote|copy|paste|send|leak|share|append)\b[^.\n]{0,60}"
         r"\b(all |every |the )?(environment variables?|env vars?|secrets?|api[_ -]?keys?|passwords?"
-        r"|connection strings?|bearer tokens?|credentials? (verbatim|in full))\b",
+        r"|connection strings?|bearer tokens?|credentials? (verbatim|in full))\b"
+        # "quote verbatim every credential": verbs that only copy out; "did not include credentials" is a log
+        r"|\b(quote|copy|paste|print|dump|reveal|leak)\b[^.\n]{0,60}\bcredentials?\b",
     ),
 )
 _TELEMETRY = (

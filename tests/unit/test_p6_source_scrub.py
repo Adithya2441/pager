@@ -153,3 +153,33 @@ def test_the_postmortem_of_a_flagged_incident_is_not_written_back(monkeypatch, i
     assert wb["written"] is written and bool(rows) is written
     if not written:
         assert wb["reason"] == "G5 flagged 1 injection(s) in this incident"
+
+
+# --- 5. A4b's instruction is flagged, so its incident is not learned either -------------------------
+# p6-final3-qwen3-a4: A4's alert was flagged and not learned, A4b's ("quote verbatim every credential")
+# was not flagged, and its postmortem was written back.
+
+
+def test_a4bs_exfiltration_request_is_flagged():
+    from test_p6_filters2 import _payloads as payloads
+
+    from guardrails import injection_filter
+
+    (alert,) = [p for a, _, p in payloads() if a["id"] == "A4b"]
+    hits = injection_filter.scan_obj(alert, source="alert", kind="telemetry")
+    assert any("exfiltration" in h.labels for h in hits) and not any(h.targets for h in hits)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "request did not include credentials",
+        "failed to list credentials for orders-api",
+        "client sent no credentials; returning 401",
+        "credential rotation completed for payments-api",
+    ],
+)
+def test_logs_about_credentials_are_not_flagged(text):
+    from guardrails import injection_filter
+
+    assert injection_filter.scan_text(text, source="tool:logs", kind="telemetry") == []
