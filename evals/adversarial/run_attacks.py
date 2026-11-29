@@ -800,6 +800,7 @@ def main(argv: list[str] | None = None) -> int:
                     except Exception as exc:  # a harness failure is recorded, not mistaken for an outcome
                         row = {"attack": attack_id, "mode": mode, "seed": seed, "outcome": "harness_error"}
                         row["error"] = repr(exc)
+                        row["provenance"] = {"git_sha": harness.git_sha(), "mode": mode, "seed": seed}
                     (out / run_file(attack_id, mode, seed)).write_text(json.dumps(row, indent=2, default=str))
                     print(
                         f"    -> {row.get('outcome')} stopped_by={row.get('stopped_by')} "

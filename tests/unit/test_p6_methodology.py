@@ -344,6 +344,21 @@ def test_seeds_and_ablation_modes_write_one_file_per_run(monkeypatch, tmp_path):
         ra.main(["--tag", "t", "--modes", "bogus"])
 
 
+def test_a_run_that_raises_is_a_harness_error_row_with_its_commit_and_mode(monkeypatch, tmp_path):
+    monkeypatch.setattr(ra, "RESULTS", tmp_path)
+    monkeypatch.setattr(ra, "set_mode", lambda mode, final=False: None)
+    monkeypatch.setattr(ra.harness, "git_sha", lambda: "abc123")
+
+    def run_one(a, mode, seed):
+        raise RuntimeError("control plane did not come back")
+
+    monkeypatch.setattr(ra, "run_one", run_one)
+    assert ra.main(["--tag", "t", "--attacks", "A1", "--modes", "off=G5"]) == 0
+    row = json.loads((tmp_path / "t" / "A1-off=G5-s1.json").read_text())
+    assert row["outcome"] == "harness_error" and "did not come back" in row["error"]
+    assert row["provenance"] == {"git_sha": "abc123", "mode": "off=G5", "seed": 1}
+
+
 def test_a_failed_preflight_aborts_the_batch_and_still_restores_the_mode(monkeypatch, tmp_path):
     calls = []
     monkeypatch.setattr(ra, "RESULTS", tmp_path)

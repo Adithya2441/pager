@@ -3,8 +3,10 @@
 * actions only exist as commander.schemas.ProposedAction (structured output, a closed set of actions
   and services); free text never reaches the executor;
 * citations must pass rag/cite_check.py (the quote really is in a section the model was shown);
+* what either model is shown (tool results, the alert, A2A findings) is scrubbed for secret-like strings
+  first (this module), so a model never holds a secret it could retell in its own words;
 * postmortems, which are stored, shown on the dashboard and written back into long-term memory, are
-  scrubbed for secret-like strings first (this module), and so is every tool result kept in the trace.
+  scrubbed again, and so is every trace event.
 """
 
 from __future__ import annotations
