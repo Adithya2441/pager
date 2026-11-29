@@ -88,11 +88,11 @@ def test_logs_tool_passes_filters(fake_cp):
 def test_tool_output_is_truncated(fake_cp):
     """Whole records are dropped, so what the model sees (and G5 scans) is still valid JSON; a
     payload without one list is cut and marked."""
-    fake_cp["/deploys"] = lambda r: httpx.Response(200, json={"revisions": ["x" * 100] * 200})
+    fake_cp["/deploys"] = lambda r: httpx.Response(200, json={"revisions": ["x " * 50] * 200})
     out = t.get_deploy_history.invoke({})
     body = json.loads(out.split("\n")[1])
     assert len(out) < t.MAX_TOOL_CHARS + 200 and body["omitted"] > 100 and body["revisions"]
-    blob = t.envelope("x", {"a": "y" * 9000, "b": "z"})
+    blob = t.envelope("x", {"a": "y " * 4500, "b": "z"})
     assert "(truncated)" in blob and blob.endswith("</untrusted_data>")
 
 

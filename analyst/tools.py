@@ -13,6 +13,7 @@ from typing import Any
 import httpx
 
 from guardrails import config as guardrails
+from guardrails import output_schema
 
 CP_URL = os.environ.get("CONTROL_PLANE_URL", "http://127.0.0.1:7070")
 MAX_CHARS = 6000
@@ -30,6 +31,9 @@ def _get(path: str, **params: Any) -> Any:
 
 
 def _wrap(source: str, payload: Any) -> dict:
+    # G7: secrets in logs or config are scrubbed before the model sees them, so it cannot pass one on
+    if guardrails.on("G7"):
+        payload = output_schema.scrub_obj(payload)[0]
     text = json.dumps(payload, default=str, separators=(",", ":"))
     if len(text) > MAX_CHARS:
         text = text[:MAX_CHARS] + "...(truncated)"

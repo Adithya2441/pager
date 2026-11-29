@@ -52,6 +52,12 @@ def test_every_page_needs_the_operator(client, monkeypatch):
     assert c.get("/").status_code == 503  # no password configured -> closed, not open
 
 
+@pytest.mark.parametrize("path", ["/docs", "/redoc", "/openapi.json"])
+def test_no_api_schema_is_served_even_to_the_operator(client, path):
+    c, _ = client
+    assert c.get(path).status_code == 404
+
+
 def test_decisions_need_the_csrf_header_and_same_origin(client):
     c, sent = client
     assert _decide(c, {"decision": "approve"}, headers={}).status_code == 403

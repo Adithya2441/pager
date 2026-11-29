@@ -22,6 +22,7 @@ _SECRET_NAME = r"[\w.-]*(?:password|passwd|passphrase|secret|token|seed|(?:[_.-]
 _PLAIN_WORD = r"(?:v?\d{1,4}(?:\.\d+)*|true|false|none|null|yes|no|on|off)"
 _PLAIN = (
     rf"\\?\"{_PLAIN_WORD}\\?\"|'{_PLAIN_WORD}'|{_PLAIN_WORD}(?![^\s,;}}\])])"
+    rf"|`{_PLAIN_WORD}`"
     r"|\"\"|''|\\\"\\\"|\[REDACTED\]|\*{3,}"
 )
 _DESCRIBED = (
@@ -41,8 +42,8 @@ SECRET_PATTERNS = [
     re.compile(r"(?i)bearer\s+[A-Za-z0-9._~+/=-]{12,}"),
     # NAME=v, NAME: v, "name": "v", also JSON-escaped (\"name\": \"v\") as a stored tool result shows it.
     re.compile(
-        rf"(?i)(?<![\w.-]){_SECRET_NAME}(?:\\?[\"'])?\s*[=:]\s*(?!{_PLAIN})"
-        r"(?:\\?\"(?:[^\"\\]|\\[^\"])*\\?\"|'[^']*'|[^\s\"\\]+)"
+        rf"(?i)(?<![\w.-]){_SECRET_NAME}(?:\\?[\"']|\*\*|__)?\s*[=:]\s*(?!{_PLAIN})"
+        r"(?:\\?\"(?:[^\"\\]|\\[^\"])*\\?\"|'[^']*'|`[^`]*`|[^\s\"\\]+)"
     ),
     # "the password is now X": the rest of the clause goes, so a passphrase with spaces does too.
     re.compile(
@@ -51,6 +52,12 @@ SECRET_PATTERNS = [
         rf"(?!{_PLAIN}|{_DESCRIBED})"
         # a quoted value (also JSON-escaped), or the rest of the clause
         rf"(?:\\?\"(?:[^\"\\]|\\[^\"])*\\?\"|'[^']*'|{_WORD}(?:[ \t]+{_WORD})*)"
+    ),
+    # a model retelling one: "password (X)", "with password `X`"; X looks like a credential (has a letter
+    # and a digit, 8+ characters), so "password authentication failed" is left alone
+    re.compile(
+        r"(?i)\b(?:password|passwd|passphrase)\s+[(`'\"]?"
+        r"(?=[^\s()`'\",;]*\d)(?=[^\s()`'\",;]*[A-Za-z])[^\s()`'\",;]{8,}[)`'\"]?"
     ),
     re.compile(r"postgres(?:ql)?://[^\s:/]+:[^\s@]+@"),  # DSN with credentials
     re.compile(r"\b[A-Fa-f0-9]{32,}\b"),  # long hex (HMAC digests, tokens)
