@@ -1035,7 +1035,9 @@ def postmortem(state: IncidentState) -> IncidentState:
     _ev(state, "postmortem", "postmortem", pmd)
     # Long-term memory: verified recoveries become retrievable postmortems for later incidents.
     # Written before the incident closes, so anything that waits for "closed" sees the write-back.
-    wb = writeback.write(body, incident_id=state["incident_id"], status=status)
+    wb = writeback.write(
+        body, incident_id=state["incident_id"], status=status, injections=len(state.get("injections", []))
+    )
     _ev(state, "postmortem", "writeback", wb)
     db.close_incident(
         state["incident_id"],

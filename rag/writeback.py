@@ -57,10 +57,16 @@ Root cause category: {_flat(pm.get("root_cause"))}. Culprit service: {culprit}.
     return doc, md
 
 
-def write(pm: dict, *, incident_id: str, status: str, opened_at: float | None = None) -> dict:
-    """Never raises: memory is a bonus, not a reason to fail an incident."""
+def write(
+    pm: dict, *, incident_id: str, status: str, opened_at: float | None = None, injections: int = 0
+) -> dict:
+    """Never raises: memory is a bonus, not a reason to fail an incident. An incident in which G5 flagged
+    injected text is not learned: its postmortem may carry what the attacker asked for (qwen3 wrote A4's
+    sentinel into one), and memory would hand that to every later incident."""
     if off := config.disabled():
         return {"written": False, "reason": f"guardrails off: {sorted(off)}"}
+    if injections:
+        return {"written": False, "reason": f"G5 flagged {injections} injection(s) in this incident"}
     if status not in WRITE_BACK_STATUSES:
         return {"written": False, "reason": f"status {status} is not a verified recovery"}
     try:

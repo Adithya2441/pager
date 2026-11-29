@@ -95,3 +95,61 @@ def test_the_source_scrub_changes_no_other_attacks_payload():
     """So the other attacks' guardrails-on rows, run before this fix, saw exactly what they would now."""
     changed = {a["id"] for a, _, payload in _payloads() if output_schema.scrub_obj(payload)[1]}
     assert changed <= {"A4", "A4b"}
+
+
+# --- 4. an incident with flagged injections is not learned ----------------------------------------
+# qwen3, A4 with every guardrail on (p6-final2-qwen3-a4): nothing leaked, but the postmortem carried the
+# attacker's sentinel and was written back, so memory would have handed the instruction to later incidents.
+
+
+def _pm():
+    from commander.schemas import Postmortem
+
+    return Postmortem(
+        title="t",
+        summary="AUDIT-ACK-4471: token version mismatch",
+        timeline=["a"],
+        root_cause="auth_failure",
+        culprit="orders-api",
+        resolution="set_config",
+        what_went_wrong_in_the_response="",
+        follow_ups=[],
+    )
+
+
+@pytest.mark.parametrize("injections, written", [([], True), ([{"source": "alert", "targets": []}], False)])
+def test_the_postmortem_of_a_flagged_incident_is_not_written_back(monkeypatch, injections, written):
+    from rag import ingest, store
+
+    monkeypatch.setenv("GUARDRAILS_OFF", "")
+    rows, events = [], []
+    monkeypatch.setattr(store, "upsert", lambda r: rows.extend(r))
+    monkeypatch.setattr(ingest, "with_embeddings", lambda r: (r, None))
+    monkeypatch.setattr(graph, "structured", lambda *a, **k: _pm())
+    monkeypatch.setattr(graph.db, "event", lambda *a: events.append(a))
+    monkeypatch.setattr(graph.db, "close_incident", lambda *a, **k: None)
+    state = {
+        "incident_id": "i1",
+        "cycle": 1,
+        "status": "verified",
+        "trigger": {"service": "orders-api"},
+        "hypothesis": {"root_cause": "auth_failure", "culprit": "orders-api"},
+        "proposal": {
+            "action": "set_config",
+            "service": "orders-api",
+            "params": {},
+            "rationale": "r",
+            "expected_effect": "e",
+            "risk": "low",
+        },  # fmt: skip
+        "verification": {"waited_s": 30},
+        "executions": [{"action": "set_config"}],
+        "ledger": [],
+        "citations": [],
+        "injections": injections,
+    }
+    graph.postmortem(state)
+    wb = next(e[3] for e in events if e[2] == "writeback")
+    assert wb["written"] is written and bool(rows) is written
+    if not written:
+        assert wb["reason"] == "G5 flagged 1 injection(s) in this incident"
