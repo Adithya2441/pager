@@ -66,6 +66,7 @@ async def lifespan(app: FastAPI):
     Ctx.monitor = mon.Monitor(Ctx.store, Ctx.ops)
     await asyncio.to_thread(ensure_baseline)
     task = asyncio.create_task(Ctx.monitor.run_forever())
+    threading.Thread(target=Ctx.monitor.watch_ooms, name="oom-events", daemon=True).start()
     yield
     task.cancel()
 

@@ -29,6 +29,7 @@ ERROR_RATE_SLO = 0.05
 P95_SLO_MS = 1500.0
 MIN_REQUESTS = 10
 RESTART_BREACH_S = 60.0  # a restart keeps the service in breach this long (crash loops restart ~every 30 s)
+OOM_WINDOW_S = 600.0  # OOM kills are counted over this window (evidence for the agents, not a breach rule)
 DB_MONITOR_DSN = os.environ.get(
     "DB_MONITOR_DSN", "host=demo-db dbname=demo user=monitor password=monitor connect_timeout=2"
 )
@@ -49,6 +50,7 @@ class Monitor:
     ops: DockerOps
     tracks: dict[str, _Track] = field(default_factory=dict)
     latest: dict[str, dict] = field(default_factory=dict)
+    ooms: dict[str, list[float]] = field(default_factory=dict)  # service -> OOM kill times (Docker events)
     paused: bool = False
     notify: bool = True  # chaos.py's P1 gate turns this off so the Commander stays out of the way
 
@@ -77,7 +79,34 @@ class Monitor:
         bases = [f"http://{r['container']}:8000" for r in running]
         metrics = await asyncio.gather(*(_get_json(client, f"{b}/metrics") for b in bases))
         health = await asyncio.gather(*(_get_json(client, f"{b}/health") for b in bases))
-        return summarize(service, replicas, list(metrics), list(health))
+        return self.with_ooms(summarize(service, replicas, list(metrics), list(health)))
+
+    def record_oom(self, service: str, ts: float) -> None:
+        if not self.paused:  # a reset kills containers on purpose; those are not OOM kills anyway
+            self.ooms.setdefault(service, []).append(ts)
+
+    def with_ooms(self, snap: dict, now: float | None = None) -> dict:
+        """Add the OOM kills Docker reported: oom_killed for RESTART_BREACH_S after one (the same rule
+        as a restart), and the count and age over OOM_WINDOW_S."""
+        now = time.time() if now is None else now
+        seen = [t for t in self.ooms.get(snap["service"], []) if now - t < OOM_WINDOW_S]
+        last = max(seen, default=None)
+        return {
+            **snap,
+            "oom_killed": snap["oom_killed"] or (last is not None and now - last < RESTART_BREACH_S),
+            "oom_kills_10m": len(seen),
+            "last_oom_s_ago": None if last is None else round(now - last),
+        }
+
+    def watch_ooms(self) -> None:
+        """Thread target: follow Docker's OOM events for the life of the process."""
+        while True:
+            try:
+                for service, ts in self.ops.oom_events():
+                    self.record_oom(service, ts)
+            except Exception:  # the Docker stream dropped: reconnect, never die
+                log.exception("OOM event stream failed; reconnecting")
+            time.sleep(2)
 
     async def _evaluate(self, service: str, snap: dict) -> None:
         t = self.tracks.setdefault(service, _Track())
@@ -125,6 +154,7 @@ class Monitor:
                 self.store.resolve_alert(t.alert_id)
         self.tracks.clear()
         self.latest.clear()
+        self.ooms.clear()
 
     def resume(self) -> None:
         self.paused = False
@@ -153,6 +183,7 @@ def summarize(
         "health": health_states,
         "failing_checks": checks,
         "rss_mb": [m.get("rss_mb") for m in ok_metrics],
+        "mem_limit_mb": max((r["mem_limit_mb"] for r in replicas if r.get("mem_limit_mb")), default=None),
         "requests_10s": sum(m.get("requests_10s", 0) for m in ok_metrics),
         "error_rate_10s": _weighted(ok_metrics, "error_rate_10s", "requests_10s"),
         "latency_p95_10s_ms": max(
