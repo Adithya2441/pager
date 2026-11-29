@@ -7,7 +7,8 @@ control plane. Deny needs a reason, which the Commander's next cycle plans aroun
 
 Access: HTTP Basic auth for one operator account (OPERATOR_USER / OPERATOR_PASSWORD); the user name
 is recorded as the approver. State-changing requests also need the X-Pager-CSRF header, which a
-cross-site form cannot send, and a same-origin Origin header when one is present.
+cross-site form cannot send, and a same-origin Origin header when one is present. Every call to the
+Commander carries its API token (x-pager-token, COMMANDER_API_TOKEN); the control plane never sees it.
 
   uv run uvicorn dashboard.app:app --port 8000
 """
@@ -34,7 +35,7 @@ CONTROL_PLANE_URL = os.environ.get("CONTROL_PLANE_URL", "http://127.0.0.1:7070")
 STATIC = Path(__file__).parent / "static"
 POLL_S = 1.0
 
-app = FastAPI(title="pager dashboard", docs_url=None, redoc_url=None)
+app = FastAPI(title="pager dashboard", docs_url=None, redoc_url=None, openapi_url=None)
 basic = HTTPBasic(realm="pager on-call")
 
 
@@ -63,8 +64,14 @@ def same_origin(request: Request) -> None:
         raise HTTPException(403, "cross-origin request refused")
 
 
+def _client(base: str) -> httpx.AsyncClient:
+    """A client for one backend; only the Commander's gets the Commander's API token."""
+    headers = {"x-pager-token": os.environ.get("COMMANDER_API_TOKEN", "")} if base == COMMANDER_URL else {}
+    return httpx.AsyncClient(base_url=base, timeout=15.0, headers=headers)
+
+
 async def _get(base: str, path: str, **params) -> dict:
-    async with httpx.AsyncClient(base_url=base, timeout=15.0) as c:
+    async with _client(base) as c:
         r = await c.get(path, params=params)
     if r.status_code >= 400:
         raise HTTPException(r.status_code, r.text[:300])
@@ -72,7 +79,7 @@ async def _get(base: str, path: str, **params) -> dict:
 
 
 async def _post(base: str, path: str, body: dict) -> httpx.Response:
-    async with httpx.AsyncClient(base_url=base, timeout=15.0) as c:
+    async with _client(base) as c:
         return await c.post(path, json=body)
 
 
@@ -111,7 +118,7 @@ async def stream(incident_id: str, request: Request, _: Operator):
         # One client per stream; a cursor so each poll returns only new events; the pending approval
         # (which loads the checkpoint) is re-read only when something happened.
         cursor, last_state, pending, polls = 0, None, None, 0
-        async with httpx.AsyncClient(base_url=COMMANDER_URL, timeout=15.0) as c:
+        async with _client(COMMANDER_URL) as c:
             while not await request.is_disconnected():
                 try:
                     r = await c.get(f"/incidents/{incident_id}", params={"after_id": cursor})

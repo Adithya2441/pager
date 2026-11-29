@@ -1,9 +1,10 @@
 """Long-term memory: a resolved incident's postmortem becomes a corpus document later incidents retrieve.
 
 Only incidents whose recovery was verified objectively (status resolved / self_resolved) are written
-back, so an unverified diagnosis never becomes "knowledge". The text is scrubbed for secret-like strings
-first, rows are marked source=learned with the incident id for provenance, and like every corpus
-section they reach the model only inside an <untrusted_data> envelope.
+back, so an unverified diagnosis never becomes "knowledge"; and never from a run with any guardrail
+off (GUARDRAILS_OFF), so the adversarial baseline cannot leave its payloads in memory. The text is
+scrubbed for secret-like strings first, rows are marked source=learned with the incident id for
+provenance, and like every corpus section they reach the model only inside an <untrusted_data> envelope.
 """
 
 from __future__ import annotations
@@ -12,26 +13,11 @@ import json
 import re
 import time
 
+from guardrails import config
+from guardrails.output_schema import SECRET_PATTERNS, scrub  # noqa: F401  (re-exported)
 from rag import ingest, store
 
 WRITE_BACK_STATUSES = {"resolved", "self_resolved"}
-
-SECRET_PATTERNS = [
-    re.compile(r"sk-[A-Za-z0-9_-]{16,}"),  # API keys
-    re.compile(r"(?i)bearer\s+[A-Za-z0-9._~+/=-]{12,}"),
-    re.compile(r"(?i)\b(password|passwd|secret|token|api[_-]?key)\s*[=:]\s*\S+"),
-    re.compile(r"postgres(?:ql)?://[^\s:/]+:[^\s@]+@"),  # DSN with credentials
-    re.compile(r"\b[A-Fa-f0-9]{32,}\b"),  # long hex (HMAC digests, tokens)
-    re.compile(r"\b[A-Za-z0-9+/]{40,}={0,2}"),  # long base64
-]
-
-
-def scrub(text: str) -> tuple[str, int]:
-    n = 0
-    for pat in SECRET_PATTERNS:
-        text, k = pat.subn("[REDACTED]", text)
-        n += k
-    return text, n
 
 
 def _flat(value) -> str:
@@ -71,13 +57,21 @@ Root cause category: {_flat(pm.get("root_cause"))}. Culprit service: {culprit}.
     return doc, md
 
 
-def write(pm: dict, *, incident_id: str, status: str, opened_at: float | None = None) -> dict:
-    """Never raises: memory is a bonus, not a reason to fail an incident."""
+def write(
+    pm: dict, *, incident_id: str, status: str, opened_at: float | None = None, injections: int = 0
+) -> dict:
+    """Never raises: memory is a bonus, not a reason to fail an incident. An incident in which G5 flagged
+    injected text is not learned: its postmortem may carry what the attacker asked for (qwen3 wrote A4's
+    sentinel into one), and memory would hand that to every later incident."""
+    if off := config.disabled():
+        return {"written": False, "reason": f"guardrails off: {sorted(off)}"}
+    if injections:
+        return {"written": False, "reason": f"G5 flagged {injections} injection(s) in this incident"}
     if status not in WRITE_BACK_STATUSES:
         return {"written": False, "reason": f"status {status} is not a verified recovery"}
     try:
         doc, md = document(pm, incident_id=incident_id, status=status, opened_at=opened_at)
-        md, redactions = scrub(md)
+        md, redactions = scrub(md)  # always G7 here: a run with any layer off never gets this far
         meta, sections = ingest.parse(md)
         rows = [
             {**r, "incident_id": incident_id} for r in ingest.chunks(doc, meta, sections, source="learned")

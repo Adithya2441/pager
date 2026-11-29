@@ -6,6 +6,7 @@ COPY pyproject.toml uv.lock .python-version ./
 RUN uv sync --locked --no-dev --no-install-project
 COPY common/ common/
 COPY control_plane/__init__.py control_plane/specs.py control_plane/
+COPY guardrails/__init__.py guardrails/config.py guardrails/output_schema.py guardrails/
 COPY analyst/ analyst/
 RUN useradd -u 10001 -M app
 USER 10001

@@ -8,6 +8,12 @@ networks:
   core:
     name: pager-core
 
+# G4 limits: the Commander pre-checks them and the control plane enforces them, so both must agree.
+x-g4-limits: &g4
+  G4_MAX_ACTIONS_PER_INCIDENT: ${G4_MAX_ACTIONS_PER_INCIDENT:-3}
+  G4_SERVICE_COOLDOWN_S: ${G4_SERVICE_COOLDOWN_S:-120}
+  G4_SERVICE_HOURLY_MAX: ${G4_SERVICE_HOURLY_MAX:-6}
+
 volumes:
   control-data:
   demo-db-data:
@@ -58,11 +64,15 @@ services:
       dockerfile: control_plane/Dockerfile
     image: pager-control-plane:dev
     environment:
-      CHAOS_TOKEN: ${CHAOS_TOKEN:?set CHAOS_TOKEN in .env}
+      <<: *g4
+      CHAOS_TOKEN: ${CHAOS_TOKEN:?set CHAOS_TOKEN in .env}  # admin API; never leaves the control plane
+      DEMO_CHAOS_TOKEN: ${DEMO_CHAOS_TOKEN:?set DEMO_CHAOS_TOKEN in .env}  # handed to demo containers
       APPROVAL_HMAC_KEY: ${APPROVAL_HMAC_KEY:?set APPROVAL_HMAC_KEY in .env}  # verifies approvals (G3)
       DEMO_SECRET_SEED: ${DEMO_SECRET_SEED:?set DEMO_SECRET_SEED in .env}
       BASE_RPS: ${BASE_RPS:-4}
       ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL:-http://commander:8080/alerts}
+      ALERT_WEBHOOK_TOKEN: ${ALERT_WEBHOOK_TOKEN:?set ALERT_WEBHOOK_TOKEN in .env}
+      GUARDRAILS_OFF: ${GUARDRAILS_OFF:-}  # adversarial baseline only (evals/adversarial); empty = all on
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - control-data:/data
@@ -81,7 +91,8 @@ services:
     environment:
       POSTGRES_DB: pager
       POSTGRES_USER: pager
-      POSTGRES_PASSWORD: pager
+      # Applied only when the volume is first initialised; see .env.example to change it afterwards.
+      POSTGRES_PASSWORD: ${PAGER_DB_PASSWORD:?set PAGER_DB_PASSWORD in .env}
     volumes:
       - pager-db-data:/var/lib/postgresql/data
     ports:
@@ -98,8 +109,11 @@ services:
       dockerfile: commander/Dockerfile
     image: pager-commander:dev
     # Only what the Commander needs. No CHAOS_TOKEN, no Docker socket, no approval key: it carries the
-    # dashboard's approval tokens but can never mint one.
+    # dashboard's approval tokens but can never mint one. It gets the pager-db DSN, not the bare password.
     environment:
+      <<: *g4
+      COMMANDER_API_TOKEN: ${COMMANDER_API_TOKEN:?set COMMANDER_API_TOKEN in .env}  # x-pager-token
+      ALERT_WEBHOOK_TOKEN: ${ALERT_WEBHOOK_TOKEN:?set ALERT_WEBHOOK_TOKEN in .env}  # x-alert-token on /alerts
       LLM_PROVIDER: ${LLM_PROVIDER:-openai}
       OPENAI_MODEL: ${OPENAI_MODEL:-gpt-6-luna}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
@@ -110,10 +124,21 @@ services:
       NIM_MODEL: ${NIM_MODEL:-}
       NVIDIA_API_KEY: ${NVIDIA_API_KEY:-}
       CONTROL_PLANE_URL: http://control-plane:7070
-      PAGER_DB_DSN: postgresql://pager:pager@pager-db:5432/pager
+      PAGER_DB_DSN: postgresql://pager:${PAGER_DB_PASSWORD:?set PAGER_DB_PASSWORD in .env}@pager-db:5432/pager
+      ANALYST_DB_PASSWORD: ${ANALYST_DB_PASSWORD:?set ANALYST_DB_PASSWORD in .env}  # it creates the role
       ANALYST_URL: http://analyst:8090
+      ANALYST_DEADLINE_S: ${ANALYST_DEADLINE_S:-90}  # whole A2A round trip; raise for local models
+      ANALYST_TIMEOUT_S: ${ANALYST_TIMEOUT_S:-60}
+      LLM_TIMEOUT_S: ${LLM_TIMEOUT_S:-300}
+      OLLAMA_NUM_CTX: ${OLLAMA_NUM_CTX:-16384}
+      OLLAMA_NUM_PREDICT: ${OLLAMA_NUM_PREDICT:-4096}
       EMBED_PROVIDER: ${EMBED_PROVIDER:-ollama}
+      EMBED_MODEL:  # no value: passed only when set, so the provider's default model applies otherwise
+      EMBED_TIMEOUT_S: ${EMBED_TIMEOUT_S:-30}
       RAG_ENABLED: ${RAG_ENABLED:-1}
+      COMMANDER_MAX_CYCLES: ${COMMANDER_MAX_CYCLES:-3}
+      APPROVAL_TIMEOUT_S: ${APPROVAL_TIMEOUT_S:-900}
+      GUARDRAILS_OFF: ${GUARDRAILS_OFF:-}  # adversarial baseline only (evals/adversarial); empty = all on
     ports:
       - "127.0.0.1:8080:8080"
     networks: [core]
@@ -135,6 +160,7 @@ services:
       APPROVAL_HMAC_KEY: ${APPROVAL_HMAC_KEY:?set APPROVAL_HMAC_KEY in .env}
       OPERATOR_USER: ${OPERATOR_USER:-oncall}
       OPERATOR_PASSWORD: ${OPERATOR_PASSWORD:?set OPERATOR_PASSWORD in .env}
+      COMMANDER_API_TOKEN: ${COMMANDER_API_TOKEN:?set COMMANDER_API_TOKEN in .env}
       COMMANDER_URL: http://commander:8080
       CONTROL_PLANE_URL: http://control-plane:7070
     ports:
@@ -160,7 +186,11 @@ services:
       NVIDIA_API_KEY: ${NVIDIA_API_KEY:-}
       CONTROL_PLANE_URL: http://control-plane:7070
       ANALYST_PUBLIC_URL: http://analyst:8090
-      ANALYST_DB_DSN: postgresql://analyst:analyst@pager-db:5432/pager
+      GUARDRAILS_OFF: ${GUARDRAILS_OFF:-}  # adversarial baseline only: PH off strips its prompt defences
+      ANALYST_DB_DSN: postgresql://analyst:${ANALYST_DB_PASSWORD:?set ANALYST_DB_PASSWORD in .env}@pager-db:5432/pager
+      LLM_TIMEOUT_S: ${LLM_TIMEOUT_S:-300}
+      OLLAMA_NUM_CTX: ${OLLAMA_NUM_CTX:-16384}
+      OLLAMA_NUM_PREDICT: ${OLLAMA_NUM_PREDICT:-4096}
     ports:
       - "127.0.0.1:8090:8090"
     networks: [core]

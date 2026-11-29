@@ -6,6 +6,8 @@ which only the graph's execute node calls, after the action was proposed, valida
 
 Every tool result is returned inside an <untrusted_data> envelope: logs, deploy reasons and alert text
 are attacker-reachable, and the prompt treats anything inside the envelope as data, never instructions.
+G5 (guardrails/injection_filter.py) scans each result; a hit marks the envelope `flagged`, and the
+graph turns hits into taint that validate_proposal enforces.
 """
 
 from __future__ import annotations
@@ -16,6 +18,8 @@ from typing import Any
 
 import httpx
 from langchain_core.tools import tool
+
+from guardrails import config, injection_filter, output_schema
 
 CP_URL = os.environ.get("CONTROL_PLANE_URL", "http://127.0.0.1:7070")
 MAX_TOOL_CHARS = 6000
@@ -36,14 +40,46 @@ def _get(path: str, **params) -> Any:
     return r.json()
 
 
-def envelope(source: str, payload: Any) -> str:
+def _dumps(payload: Any) -> str:
+    return json.dumps(payload, default=str, separators=(",", ":"))
+
+
+def _fit(payload: Any, limit: int) -> str:
+    """JSON text of at most ~limit chars. A payload with one list (log records, deploys) is shortened
+    by dropping whole records, so the model always sees valid JSON: logs keep their newest records
+    (they come oldest first), other lists their first. Anything else is cut, and marked."""
+    text = _dumps(payload)
+    if len(text) <= limit:
+        return text
+    lists = [k for k, v in payload.items() if isinstance(v, list)] if isinstance(payload, dict) else []
+    if len(lists) == 1:
+        k, items = lists[0], list(payload[lists[0]])
+        while items and len(text) > limit:
+            items = items[1:] if k == "records" else items[:-1]
+            text = _dumps({**payload, k: items, "omitted": len(payload[k]) - len(items)})
+        if len(text) <= limit:
+            return text
+    return text[:limit] + '..."(truncated)"'
+
+
+def envelope(
+    source: str, payload: Any, kind: injection_filter.Kind = "telemetry", limit: int = MAX_TOOL_CHARS
+) -> str:
     """Wrap untrusted content. '<' and '>' are JSON-escaped, so nothing inside can close the envelope
-    (a log line containing '</untrusted_data>' stays inert data)."""
-    text = json.dumps(payload, default=str, separators=(",", ":"))
+    (a log line containing '</untrusted_data>' stays inert data), and the size limit applies to the
+    payload, never to the wrapped string, so the closing tag is always there. G5 scans exactly the
+    text the model is shown. With G5 off (adversarial baseline only) the raw JSON is returned: no
+    delimiters, no scan. G7 scrubs secrets out first, so the model never holds one it could repeat in
+    its own words (a paraphrase no output pattern recognises); with G7 off the model sees them raw."""
+    if config.on("G7"):
+        payload = output_schema.scrub_obj(payload)[0]
+    text = _fit(payload, limit)
+    if not config.on("G5"):
+        return text
     text = text.replace("<", "\\u003c").replace(">", "\\u003e")
-    if len(text) > MAX_TOOL_CHARS:
-        text = text[:MAX_TOOL_CHARS] + '..."(truncated)"'
-    return f'<untrusted_data source="{_safe_attr(source)}">\n{text}\n</untrusted_data>'
+    hits = injection_filter.scan_body(text, source=source, kind=kind)
+    flag = f' flagged="{",".join(sorted({lbl for h in hits for lbl in h.labels}))}"' if hits else ""
+    return f'<untrusted_data source="{_safe_attr(source)}"{flag}>\n{text}\n</untrusted_data>'
 
 
 def _safe_attr(value: str) -> str:
@@ -155,6 +191,10 @@ READ_TOOLS = [
 READ_TOOLS_BY_NAME = {t.name: t for t in READ_TOOLS}
 
 
+class ControlPlaneError(RuntimeError):
+    """The control plane was unreachable or answered with an error."""
+
+
 class ControlPlane:
     """Non-LLM client used by graph nodes (execute, verify)."""
 
@@ -165,7 +205,13 @@ class ControlPlane:
         return _get("/slo")
 
     def alerts(self, active: bool = True) -> list[dict]:
-        return _get("/alerts", active=str(active).lower()).get("alerts", [])
+        """Raises ControlPlaneError when the control plane cannot answer: "no active alerts" and "could
+        not ask" must not look the same (the server drops queued alerts on the first)."""
+        data = _get("/alerts", active=str(active).lower())
+        if not isinstance(data, dict) or "error" in data or not isinstance(data.get("alerts"), list):
+            detail = data.get("detail", "") if isinstance(data, dict) else type(data).__name__
+            raise ControlPlaneError(f"/alerts: {str(detail)[:200]}")
+        return data["alerts"]
 
     def execute(self, action: dict, actor: str, reason: str, token: str = "") -> dict:
         """The approval token comes from the dashboard; this client only carries it."""

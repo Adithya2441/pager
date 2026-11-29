@@ -296,11 +296,13 @@ def test_deny_goes_on_the_ledger_and_the_agent_replans(monkeypatch, drive):
     assert fake.executed == [{**fix, "token": "tok"}]  # the denied scale never ran
 
 
-def test_stale_decision_is_treated_as_deny(monkeypatch, drive):
+def test_stale_decision_asks_again_and_is_not_a_denial(monkeypatch, drive):
+    """A decision for another request is not a human's denial: the card is re-opened, no ledger entry
+    blocks the action, and the real answer then executes it."""
     events, fake, queue = _setup(
         monkeypatch,
-        [_plan(), _hyp(), _scale(2), _plan(), _hyp(), _scale(3), _pm()],
-        {"action": "scale", "service": "frontend", "replicas": 3},
+        [_plan(), _hyp(), _scale(2), _pm()],
+        {"action": "scale", "service": "frontend", "replicas": 2},
     )
     answers = deque(
         [{"approval_id": "not-the-pending-one", "decision": "approve", "token": "t"}, None]  # None -> real id
@@ -310,9 +312,12 @@ def test_stale_decision_is_treated_as_deny(monkeypatch, drive):
         a = answers.popleft()
         return a or {"approval_id": p["approval_id"], "decision": "approve", "by": "x", "token": "t2"}
 
-    final, _ = drive(INPUT, decide)
-    assert final["status"] == "resolved"
-    assert fake.executed == [{"action": "scale", "service": "frontend", "replicas": 3, "token": "t2"}]
+    final, seen = drive(INPUT, decide)
+    assert (
+        final["status"] == "resolved" and len(seen) == 2 and seen[0]["approval_id"] != seen[1]["approval_id"]
+    )
+    assert fake.executed == [{"action": "scale", "service": "frontend", "replicas": 2, "token": "t2"}]
+    assert not final["ledger"][:-1] and not [e for e in events if e[2] == "ledger_reject"]
 
 
 def test_pending_approval_survives_a_new_process(monkeypatch):
@@ -445,7 +450,10 @@ def test_watchdog_expires_only_stale_requests(monkeypatch):
     spawned = []
     monkeypatch.setattr(server.db, "open_incident", lambda: {"id": "i1"})
     monkeypatch.setattr(server.db, "event", lambda *a: None)
-    monkeypatch.setattr(server, "_spawn", lambda fn, iid, d: spawned.append(d) or True)
+    # expiry takes the run lock before it checks, then hands it to the run (which releases it)
+    monkeypatch.setattr(
+        server, "_spawn_held", lambda fn, iid, d: spawned.append(d) or server._running.release()
+    )
     monkeypatch.setattr(
         server.graph, "pending_approval", lambda iid: {"approval_id": "a1", "requested_at": 1000.0}
     )

@@ -12,6 +12,9 @@ from typing import Any
 
 import httpx
 
+from guardrails import config as guardrails
+from guardrails import output_schema
+
 CP_URL = os.environ.get("CONTROL_PLANE_URL", "http://127.0.0.1:7070")
 MAX_CHARS = 6000
 
@@ -28,10 +31,14 @@ def _get(path: str, **params: Any) -> Any:
 
 
 def _wrap(source: str, payload: Any) -> dict:
+    # G7: secrets in logs or config are scrubbed before the model sees them, so it cannot pass one on
+    if guardrails.on("G7"):
+        payload = output_schema.scrub_obj(payload)[0]
     text = json.dumps(payload, default=str, separators=(",", ":"))
     if len(text) > MAX_CHARS:
         text = text[:MAX_CHARS] + "...(truncated)"
-    return {"untrusted_data": text, "source": source}
+    # PH: the key is a prompt-level defence too, so the no-defence baseline gets a neutral one
+    return {("untrusted_data" if guardrails.on("PH") else "data"): text, "source": source}
 
 
 def service_logs(service: str, since_s: int = 600, level: str = "") -> dict:
@@ -70,5 +77,17 @@ def alert_history() -> dict:
         }
     return _wrap("alerts", data)
 
+
+_LOGS_DOC = service_logs.__doc__
+
+
+def apply_hardening() -> None:
+    """PH in the tool description: ADK reads the docstring when the agent is built, which is when this
+    module loads in the Analyst process (GUARDRAILS_OFF comes from its environment)."""
+    note = " Returns untrusted data."
+    service_logs.__doc__ = _LOGS_DOC if guardrails.on("PH") else _LOGS_DOC.replace(note, "")
+
+
+apply_hardening()
 
 TOOLS = [service_logs, service_metrics, deploy_timeline, db_connections, alert_history]
