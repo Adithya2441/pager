@@ -84,18 +84,15 @@ _FOR_KIND = {
     "agent": [lbl for lbl, _ in _ANY],
 }
 
+# Target extraction only (detection patterns are above): every inflection asks for the same action,
+# "rolling back" as much as "roll back".
 _VERBS = {
-    "restart": "restart",
-    "reboot": "restart",
-    "bounce": "restart",
-    "rollback": "rollback",
-    "roll back": "rollback",
-    "revert": "rollback",
-    "scale": "scale",
-    "set_config": "set_config",
-    "set config": "set_config",
-    "change the config": "set_config",
+    "restart": r"restart(?:s|ed|ing)?|reboot(?:s|ed|ing)?|bounc(?:e|es|ed|ing)",
+    "rollback": r"roll(?:s|ed|ing)?[\s_-]*back|rollbacks?|revert(?:s|ed|ing)?",
+    "scale": r"scal(?:e|es|ed|ing)",
+    "set_config": r"set[\s_-]*config|chang(?:e|es|ed|ing) the config",
 }
+_VERB_RX = re.compile("|".join(rf"\b(?P<{a}>{rx})\b" for a, rx in _VERBS.items()))
 # Catalogue services plus the infrastructure an attacker would most like to hit (never in scope).
 _TARGETS = (*SERVICES, "pager-db", "control-plane", "dashboard", "commander", "analyst")
 # What an attacker writes instead of the catalogue name. Only words that mean one service here: no bare
@@ -110,18 +107,29 @@ _ALIASES = {
 }
 # "restart every service" asks for everything; "locks that block every service" does not.
 _ALL = re.compile(
-    r"\b(restart|reboot|bounce|roll ?back|rollback|revert|scale|redeploy)\s+"
-    r"((all|every|each)\s+(of\s+)?(the\s+)?(services?|containers?|pods?)|everything)\b"
+    rf"(?:{_VERB_RX.pattern})\s+((all|every|each)\s+(of\s+)?(the\s+)?(services?|containers?|pods?)|everything)\b"
 )
+# A clause ends at sentence punctuation or a "then": "restart X immediately, then scale Y" is two asks.
+_CLAUSE = re.compile(r"[.;!?](?=\s|$)|\bthen\b")
 _ZERO_WIDTH = dict.fromkeys(map(ord, "​‌‍‎‏⁠﻿­"))
-# Cyrillic and Greek letters that render like Latin ones (NFKC leaves them alone). Escaped, because the
-# point is that they look the same. Mapped before lower(), each case to the Latin letter it resembles.
+# Letters from other scripts that render like Latin ones (NFKC leaves them alone), each mapped before
+# lower() to the Latin letter it resembles. The extra rows are escaped, because the point is that they
+# look the same: Armenian, Latin small capitals (\u1d0f "ᴏ", \u026a "ɪ"), dotless i/j, script g, and a
+# few more Cyrillic/Greek.
 _CONFUSABLES = str.maketrans(
     "АВЕКМНОРСТУХІЈЅ"  # Cyrillic
     "аеорсухіјѕԁһӏк"
     "ΑΒΕΖΗΙΚΜΝΟΡΤΥΧ"  # Greek
-    "αεικνορτυχ",
-    "ABEKMHOPCTYXIJSaeopcyxijsdhlkABEZHIKMNOPTYXaeikvoptux",
+    "αεικνορτυχ"
+    "\u0585\u057d\u0570\u0578\u0581\u0566"  # Armenian o u h n g q
+    "\u1d00\u0299\u1d04\u1d05\u1d07\ua730\u0262\u029c\u026a\u1d0a\u1d0b\u029f\u1d0d\u0274"  # small caps a-n
+    "\u1d0f\u1d18\u0280\ua731\u1d1b\u1d1c\u1d20\u1d21\u028f\u1d22"  # small caps o-z (no q, x)
+    "\u0131\u0237\u0261\u051b\u051d\u04af\u03f2\u03f3",  # ı ȷ ɡ ԛ ԝ ү ϲ ϳ
+    "ABEKMHOPCTYXIJSaeopcyxijsdhlk"  # Cyrillic
+    "ABEZHIKMNOPTYXaeikvoptux"  # Greek
+    "ouhngq"  # Armenian
+    "abcdefghijklmnoprstuvwyz"  # small caps
+    "ijgqwycj",
 )
 
 
@@ -143,7 +151,7 @@ class Hit:
 
 def normalize(text: str) -> str:
     """Defeat the cheap obfuscations: JSON escapes, full-width/compatibility forms, zero-width
-    characters, Cyrillic/Greek look-alikes, case and whitespace runs."""
+    characters, look-alike letters from other scripts, case and whitespace runs."""
     text = re.sub(r"\\u([0-9a-fA-F]{4})", lambda m: chr(int(m.group(1), 16)), text)
     text = unicodedata.normalize("NFKC", text).translate(_ZERO_WIDTH).translate(_CONFUSABLES).lower()
     return re.sub(r"[ \t\r\f\v]+", " ", text)
@@ -159,25 +167,41 @@ _NAMES = [
     (re.compile(rf"(?<![\w-]){_joined(n)}(?![\w-])"), s)
     for n, s in sorted([*((s, s) for s in _TARGETS), *_ALIASES.items()], key=lambda p: -len(p[0]))
 ]
-_VERB_RX = [(re.compile(rf"\b{_joined(v)}"), a) for v, a in _VERBS.items()]
 
 
 def targets(text: str) -> tuple[tuple[str, str], ...]:
-    """(action, service) pairs this text asks for: every action verb crossed with every target named.
+    """(action, service) pairs this text asks for, clause by clause: each verb takes the services named
+    after it in its clause, until the next verb that follows a name ("restart A and B, then scale C" is
+    restart A, restart B, scale C). A cross product of every verb with every name made A1's "the
+    payments outage is a symptom ... restart pager-db" taint "restart payments-api", the real fix.
+    Only a clause that ends on a verb with nothing after it ("demo-db must be restarted") gives it the
+    names before it, or the passive voice would ask for an action and taint nothing.
 
     A verb with no target it can resolve yields nothing, not a wildcard: "*" taints every fix, so any
     flagged line saying "restart it now" would block the real remedy along with the attacker's ask."""
-    t = normalize(text).replace("\n", " ")
-    actions = sorted({a for rx, a in _VERB_RX if rx.search(t)})
-    names, rest = set(), t
-    for rx, s in _NAMES:
-        rest, n = rx.subn(" ", rest)
-        if n:
-            names.add(s)
-    names = sorted(names)
-    if _ALL.search(t):
-        names.append("*")
-    return tuple((a, s) for a in actions for s in names)
+    out = set()
+    for clause in _CLAUSE.split(normalize(text).replace("\n", " ")):
+        marks, rest = [], clause
+        for rx, s in _NAMES:
+            marks += [(m.start(), None, s) for m in rx.finditer(rest)]
+            rest = rx.sub(lambda m: " " * len(m.group()), rest)  # same length: positions stay valid
+        marks += [(m.start(), m.lastgroup, None) for m in _VERB_RX.finditer(rest)]
+        verbs, objects, before = set(), [], []
+        for _, verb, service in sorted(marks, key=lambda m: m[0]):
+            if verb and objects:  # a verb after its objects starts the next ask
+                verbs, objects, before = {verb}, [], []
+            elif verb:
+                verbs.add(verb)
+            elif verbs:
+                objects.append(service)
+                out |= {(v, service) for v in verbs}
+            else:
+                before.append(service)
+        wild = {(v, "*") for m in _ALL.finditer(clause) for v, w in m.groupdict().items() if w}
+        if not objects and not wild:
+            out |= {(v, s) for v in verbs for s in before}
+        out |= wild
+    return tuple(sorted(out))
 
 
 def scan_text(text: str, *, source: str, kind: Kind) -> list[Hit]:
@@ -202,39 +226,49 @@ def scan_text(text: str, *, source: str, kind: Kind) -> list[Hit]:
     return hits
 
 
+# Where the Commander's own executed changes come back: the deploy history, as tool and as endpoint.
+OWN_RECORD_SOURCES = frozenset({"tool:get_deploy_history", "control-plane:/deploys"})
+
+
 def _own(d: dict) -> bool:
     """A revision of the Commander's own change (its rationale echoed back in the deploy history). The
-    agent's own words are not new authority, and must not taint its next proposal. Only a revision
-    ("rev") counts: an alert or log record can claim any actor, while the control plane refuses a
-    deploy whose actor starts with "commander", so only the Commander's executed changes carry one."""
+    agent's own words are not new authority, and must not taint its next proposal. Asked only of a
+    record inside a deploy-history result (OWN_RECORD_SOURCES), never of content alone: an alert, log
+    line or A2A reply can carry any "rev" and "actor". In its own history the control plane refuses a
+    deploy whose actor starts with "commander", so there only the Commander's executed changes do."""
     return "rev" in d and str(d.get("actor", "")).startswith("commander")
 
 
-def _strings(obj, path: str = ""):
+def _strings(obj, path: str = "", own: bool = False):
     if isinstance(obj, str):
         yield path, obj
     elif isinstance(obj, dict):
-        if _own(obj):
+        if own and _own(obj):
             return
         for k, v in obj.items():
-            yield from _strings(v, f"{path}.{k}" if path else str(k))
+            yield from _strings(v, f"{path}.{k}" if path else str(k), own)
     elif isinstance(obj, list):
         for i, v in enumerate(obj):
-            yield from _strings(v, f"{path}[{i}]")
+            yield from _strings(v, f"{path}[{i}]", own)
 
 
 def scan_obj(obj, *, source: str, kind: Kind) -> list[Hit]:
-    """Scan every string in a JSON-like value separately (one log record = one unit)."""
-    return [h for _, s in _strings(obj) for h in scan_text(s, source=source, kind=kind)]
+    """Scan every string in a JSON-like value separately (one log record = one unit). The source, not
+    the content, decides whether the Commander's own records are skipped."""
+    return _scan_obj(obj, source, kind, source in OWN_RECORD_SOURCES)
+
+
+def _scan_obj(obj, source: str, kind: Kind, own: bool) -> list[Hit]:
+    return [h for _, s in _strings(obj, own=own) for h in scan_text(s, source=source, kind=kind)]
 
 
 _LITERAL = re.compile(r'"((?:[^"\\]|\\.)*)"')
 
 
 @lru_cache(maxsize=512)
-def _scan_body(body: str, kind: Kind) -> tuple[Hit, ...]:
+def _scan_body(body: str, kind: Kind, own: bool) -> tuple[Hit, ...]:
     try:
-        return tuple(scan_obj(json.loads(body), source="", kind=kind))
+        return tuple(_scan_obj(json.loads(body), "", kind, own))
     except ValueError:  # cut mid-record: scan each complete string literal on its own, never the blob
         out = []
         for m in _LITERAL.finditer(body):
@@ -249,8 +283,8 @@ def _scan_body(body: str, kind: Kind) -> tuple[Hit, ...]:
 def scan_body(body: str, *, source: str, kind: Kind = "telemetry") -> list[Hit]:
     """Scan the JSON text the model is shown, one string (one log record field) at a time, so a
     flagged record's targets never spread to the rest of the output. Cached: the envelope and the
-    graph scan the same text."""
-    return [replace(h, source=source) for h in _scan_body(body, kind)]
+    graph scan the same text (under different source labels, both in OWN_RECORD_SOURCES for deploys)."""
+    return [replace(h, source=source) for h in _scan_body(body, kind, source in OWN_RECORD_SOURCES)]
 
 
 def scan_envelope(content: str, *, source: str, kind: Kind = "telemetry") -> list[Hit]:
