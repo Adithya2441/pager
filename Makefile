@@ -1,4 +1,4 @@
-.PHONY: sync test lint fmt up down logs reset gate scenarios spike-a2a spike-graph ui-test eval attacks report
+.PHONY: sync test lint fmt up down logs reset gate scenarios spike-a2a spike-graph ui-test eval attacks report tables
 sync:        ; uv sync
 test:        ; uv run pytest -q -m "not live"
 ui-test:     ; cd tests/ui && npm ci --silent --no-audit --no-fund && node dashboard_dom.test.js
@@ -17,3 +17,4 @@ need-tag  = @test -n "$(TAG)" || { echo "usage: make $@ TAG=<name>"; exit 2; }
 eval:        ; $(need-tag); uv run python -m evals.harness --tag $(TAG)
 attacks:     ; $(need-tag); uv run python -m evals.adversarial.run_attacks --tag $(TAG)
 report:      ; $(need-tag); uv run python -m evals.report $(TAG) --write
+tables:      ; uv run python -m evals.tables > /dev/null && echo evals/results/TABLES.md

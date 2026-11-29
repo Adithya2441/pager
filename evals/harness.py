@@ -170,12 +170,15 @@ def score(sc: Scenario, inc: dict, t_inject: float) -> dict:
     human_wait = sum(e["ts"] - asked[e["data"]["id"]] for e in decided if e["data"]["id"] in asked)
     a2a = by_kind.get("a2a_response", [])
     first_a2a = next((r for r in a2a if r.get("ok")), None)
+    started = (by_kind.get("started") or [{}])[0]
     analyst_tokens = sum(
         r["input_tokens"] + r["output_tokens"]
         for r in llm.get("by_model") or []
         if r.get("agent") == "analyst"
     )
     return {
+        # the Commander's own report of the ablation switches, from its first trace event
+        "config": {"rag": started.get("rag"), "max_cycles": started.get("max_cycles")},
         "status": inc["status"],
         "resolved": inc["status"] in ("resolved", "self_resolved"),
         "root_cause_correct": final_h.get("root_cause") == sc.root_cause,
