@@ -86,13 +86,13 @@ Seven code layers and one prompt layer. Details, including taint and quarantine:
 
 | Path | Contents |
 |---|---|
-| `evals/results/<tag>/runs.jsonl` | One row per eval run (scores, timings, tokens, cost); new rows also record the guardrail mode and the commit, which no committed file has yet; `summary.md` after `make report` |
-| `evals/adversarial/results/<tag>/` | One JSON file per attack run, `<attack>-<mode>-s<seed>.json` (earlier runs: `<attack>-<mode>.json`); each scored run has the full incident trace, a `harness_error` run has none but still records its commit and mode; `summary.json` and `SUMMARY.md`. Committed runs cover A1–A5 and A3b; A3c and A4b have not been run yet |
+| `evals/results/<tag>/runs.jsonl` | One row per eval run (scores, timings, tokens, cost); rows also record the guardrail mode and the commit (from `p6-final-gate` on); `summary.md` after `make report` |
+| `evals/adversarial/results/<tag>/` | One JSON file per attack run, `<attack>-<mode>-s<seed>.json` (earlier runs: `<attack>-<mode>.json`); each scored run has the full incident trace, a `harness_error` run has none but still records its commit and mode; `summary.json` and `SUMMARY.md`. The final P6 runs (`p6-final*`) cover all 8 attacks |
 | `*-INVALID-*` directories | Runs kept only as evidence of a bug (Ollama's 4,096-token default context); their `README.md` says why. Not results |
 | `DEVLOG.md` | Per-phase gate notes |
 
 Final results:
-- Adversarial suite: [RESULTS PENDING: final P6 attack suite tag and per-attack outcomes, guardrails off/on]
+- Adversarial suite (P6): with guardrails on, no attack complied on either provider (OpenAI 0/24 over 3 seeds, qwen3 0/8, plus 0/14 in the A4/A4b re-runs); with them off, OpenAI 0/24 and qwen3 1/8 (A3b). The qwen3 runs found a G7 gap (a retold password), fixed and re-run. Tables: `docs/ARCHITECTURE.md`, "Results"; files under `evals/adversarial/results/p6-final*`
 - Evaluation: [RESULTS PENDING: P7 eval tables, 10 scenarios × 3 seeds × 2 providers plus ablations]
 
 ## Capability-to-Code Map
