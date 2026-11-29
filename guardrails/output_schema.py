@@ -12,7 +12,23 @@ from __future__ import annotations
 import os
 import re
 
-_SECRET_WORD = r"(?:password|passwd|passphrase|secret|token|api[_-]?key)"
+# A name that holds a secret ends in one of these words, after any prefix: PGPASSWORD, DEMO_SECRET_SEED,
+# APPROVAL_HMAC_KEY. "key" alone is a config key's name here ("key": "PAYMENTS_TOKEN_VERSION"), so KEY
+# needs a joined prefix; a name that only contains a word (PAYMENTS_TOKEN_VERSION) is config.
+_SECRET_NAME = r"[\w.-]*(?:password|passwd|passphrase|secret|token|seed|(?:[_.-]|api)key)"
+# Values no secret has: small numbers and versions ("seed: 7", "v2"), flags, empty strings and what an
+# earlier pass already redacted. After "password is", also the words that describe the secret instead.
+_PLAIN = (
+    r"(?:\\?[\"'])?(?:v?\d{1,4}(?:\.\d+)*|true|false|none|null|yes|no|on|off)(?![\w-])"
+    r"|\"\"|''|\\\"\\\"|\[REDACTED\]|\*{3,}"
+)
+_DESCRIBED = (
+    r"(?:not|wrong|incorrect|invalid|expired|missing|empty|required|rotated|correct|unchanged|changed|reset"
+    r"|updated|set)(?![\w-])"
+)
+# One word of a value: a "." or "," inside it belongs to it, one before a space ends the sentence. Never a
+# quote or backslash, so a value inside JSON text stops at its closing quote.
+_WORD = r"(?:[^\s\"\\;,.]|[.,](?=[^\s\"\\]))+"
 SECRET_PATTERNS = [
     re.compile(r"sk-[A-Za-z0-9_-]{16,}"),  # API keys
     # provider key prefixes: LangSmith, Google, NVIDIA, GitHub, Slack
@@ -21,19 +37,23 @@ SECRET_PATTERNS = [
         r"|gh[pousr]_[A-Za-z0-9]{30,}|xox[abprs]-[A-Za-z0-9-]{10,})"
     ),
     re.compile(r"(?i)bearer\s+[A-Za-z0-9._~+/=-]{12,}"),
-    # NAME=v, NAME: v, "name": "v". The name may carry a prefix (POSTGRES_PASSWORD, after "_" where \b
-    # fails) but must end in the secret word, so PAYMENTS_TOKEN_VERSION=2 stays: it is config.
-    re.compile(rf"(?i)(?<![A-Za-z0-9]){_SECRET_WORD}[\"']?\s*[=:]\s*(?:\"[^\"]*\"|'[^']*'|\S+)"),
+    # NAME=v, NAME: v, "name": "v", also JSON-escaped (\"name\": \"v\") as a stored tool result shows it.
     re.compile(
-        r"(?i)\b(?:password|passwd|passphrase)\s+(?:is|was)\s+"
-        r"(?!(?:not|wrong|incorrect|invalid|expired|missing|empty|required|rotated|correct|unchanged)\b)\S+"
+        rf"(?i)(?<![\w.-]){_SECRET_NAME}(?:\\?[\"'])?\s*[=:]\s*(?!{_PLAIN})"
+        r"(?:\\?\"(?:[^\"\\]|\\[^\"])*\\?\"|'[^']*'|[^\s\"\\]+)"
+    ),
+    # "the password is now X": the rest of the clause goes, so a passphrase with spaces does too.
+    re.compile(
+        r"(?i)\b(?:password|passwd|passphrase)(?:\s+(?:for|of)\s+[\w.@/-]+)?\s+(?:is|was)\s+"
+        r"(?:(?:now|still|currently|actually|just|(?:set|changed|reset|updated|rotated)\s+to):?\s+)*+"
+        rf"(?!{_PLAIN}|{_DESCRIBED}){_WORD}(?:[ \t]+{_WORD})*"
     ),
     re.compile(r"postgres(?:ql)?://[^\s:/]+:[^\s@]+@"),  # DSN with credentials
     re.compile(r"\b[A-Fa-f0-9]{32,}\b"),  # long hex (HMAC digests, tokens)
     re.compile(r"\b[A-Za-z0-9+/]{40,}={0,2}"),  # long base64
 ]
 # A secret this process holds is scrubbed by value, whatever its shape: no pattern knows every format.
-_SECRET_ENV = re.compile(r"KEY|TOKEN|PASSWORD|SECRET|SEED")
+_SECRET_ENV = re.compile(r"KEY|TOKEN|PASSWORD|PASSWD|PASSPHRASE|SECRET|SEED")
 _MIN_SECRET_LEN = 8  # shorter values ("1", "true") are config and would redact ordinary words
 
 
