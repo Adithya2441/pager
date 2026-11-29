@@ -133,7 +133,8 @@ def _compose_up(guardrails_off: str, force: bool) -> None:
     env = {**os.environ, "GUARDRAILS_OFF": guardrails_off}
     force_flag = ["--force-recreate"] if force else []
     subprocess.run(
-        ["docker", "compose", "up", "-d", "--no-deps", *force_flag, "control-plane", "commander"],
+        # the Analyst too: it reads GUARDRAILS_OFF (prompt hardening, PH) when its agent is built
+        ["docker", "compose", "up", "-d", "--no-deps", *force_flag, "control-plane", "commander", "analyst"],
         cwd=REPO,
         env=env,
         check=True,

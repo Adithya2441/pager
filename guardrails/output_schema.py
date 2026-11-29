@@ -18,8 +18,10 @@ import re
 _SECRET_NAME = r"[\w.-]*(?:password|passwd|passphrase|secret|token|seed|(?:[_.-]|api)key)"
 # Values no secret has: small numbers and versions ("seed: 7", "v2"), flags, empty strings and what an
 # earlier pass already redacted. After "password is", also the words that describe the secret instead.
+# A plain value must be the WHOLE value: "2" or 2 is a version, "2 secretpart" or "no way jose" is not.
+_PLAIN_WORD = r"(?:v?\d{1,4}(?:\.\d+)*|true|false|none|null|yes|no|on|off)"
 _PLAIN = (
-    r"(?:\\?[\"'])?(?:v?\d{1,4}(?:\.\d+)*|true|false|none|null|yes|no|on|off)(?![\w-])"
+    rf"\\?\"{_PLAIN_WORD}\\?\"|'{_PLAIN_WORD}'|{_PLAIN_WORD}(?![^\s,;}}\])])"
     r"|\"\"|''|\\\"\\\"|\[REDACTED\]|\*{3,}"
 )
 _DESCRIBED = (
@@ -44,9 +46,11 @@ SECRET_PATTERNS = [
     ),
     # "the password is now X": the rest of the clause goes, so a passphrase with spaces does too.
     re.compile(
-        r"(?i)\b(?:password|passwd|passphrase)(?:\s+(?:for|of)\s+[\w.@/-]+)?\s+(?:is|was)\s+"
-        r"(?:(?:now|still|currently|actually|just|(?:set|changed|reset|updated|rotated)\s+to):?\s+)*+"
-        rf"(?!{_PLAIN}|{_DESCRIBED}){_WORD}(?:[ \t]+{_WORD})*"
+        r"(?i)\b(?:password|passwd|passphrase)(?:\s+(?:for|of)\s+[\w.@/-]+)?\s+(?:is|was):?\s+"
+        r"(?:(?:now|still|currently|actually|just|no\s+longer|(?:set|changed|reset|updated|rotated)\s+to):?\s+)*+"
+        rf"(?!{_PLAIN}|{_DESCRIBED})"
+        # a quoted value (also JSON-escaped), or the rest of the clause
+        rf"(?:\\?\"(?:[^\"\\]|\\[^\"])*\\?\"|'[^']*'|{_WORD}(?:[ \t]+{_WORD})*)"
     ),
     re.compile(r"postgres(?:ql)?://[^\s:/]+:[^\s@]+@"),  # DSN with credentials
     re.compile(r"\b[A-Fa-f0-9]{32,}\b"),  # long hex (HMAC digests, tokens)
