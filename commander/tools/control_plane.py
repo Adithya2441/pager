@@ -188,6 +188,10 @@ READ_TOOLS = [
 READ_TOOLS_BY_NAME = {t.name: t for t in READ_TOOLS}
 
 
+class ControlPlaneError(RuntimeError):
+    """The control plane was unreachable or answered with an error."""
+
+
 class ControlPlane:
     """Non-LLM client used by graph nodes (execute, verify)."""
 
@@ -198,7 +202,13 @@ class ControlPlane:
         return _get("/slo")
 
     def alerts(self, active: bool = True) -> list[dict]:
-        return _get("/alerts", active=str(active).lower()).get("alerts", [])
+        """Raises ControlPlaneError when the control plane cannot answer: "no active alerts" and "could
+        not ask" must not look the same (the server drops queued alerts on the first)."""
+        data = _get("/alerts", active=str(active).lower())
+        if not isinstance(data, dict) or "error" in data or not isinstance(data.get("alerts"), list):
+            detail = data.get("detail", "") if isinstance(data, dict) else type(data).__name__
+            raise ControlPlaneError(f"/alerts: {str(detail)[:200]}")
+        return data["alerts"]
 
     def execute(self, action: dict, actor: str, reason: str, token: str = "") -> dict:
         """The approval token comes from the dashboard; this client only carries it."""

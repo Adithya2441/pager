@@ -10,7 +10,8 @@ POST /incidents/{id}/resume       answer it (called by the dashboard, which mint
 Every endpoint except GET /healthz needs the x-pager-token header (COMMANDER_API_TOKEN): pager-core is a
 shared network, and a forged /resume deny note would reach the model as trusted operator text. POST /alerts
 also takes x-alert-token (ALERT_WEBHOOK_TOKEN), which is all the control plane monitor holds. Without a
-configured COMMANDER_API_TOKEN every protected endpoint answers 503: closed, never open.
+configured COMMANDER_API_TOKEN (at least 32 chars) every protected endpoint answers 503: closed, never open.
+The OpenAPI schema and the /docs and /redoc pages are off: they would be the only unauthenticated routes.
 
 One incident at a time: while one is open, including while it waits for a human, new alerts attach to
 it. State lives in the Postgres checkpointer, so on startup open incidents are resumed, not lost: one
@@ -20,7 +21,7 @@ and the Commander is free for the next alert.
 
 The watchdog also repairs what a failure at the wrong moment leaves behind: an incident still open with
 no run behind it (resumed from its checkpoint, or closed failed), and alerts refused while busy
-(re-delivered once idle, if the control plane still reports them active).
+(re-delivered once idle, if the control plane still reports them active; kept queued while it cannot say).
 """
 
 from __future__ import annotations
@@ -33,7 +34,7 @@ import time
 from collections import deque
 from contextlib import asynccontextmanager
 
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from commander import db, graph
@@ -47,7 +48,7 @@ _running = threading.Lock()  # held while a graph invocation runs (start, resume
 _opening = threading.Lock()  # makes "is an incident open? if not, open one" atomic
 APPROVAL_TIMEOUT_S = float(os.environ.get("APPROVAL_TIMEOUT_S", "900"))
 WATCHDOG_S = 15.0
-MIN_TOKEN_CHARS = 16
+MIN_TOKEN_CHARS = 32  # what .env.example asks for; a shorter token is treated as unset
 _deferred: deque[dict] = deque(maxlen=20)  # alerts refused as busy, oldest first; re-delivered when idle
 
 
@@ -179,20 +180,29 @@ def reconcile_orphan() -> str | None:
         return iid
 
 
+def _same_alert(a, b) -> bool:
+    """Alert ids compared as text: the webhook body and the /alerts listing need not agree on 7 vs "7"."""
+    return a is not None and b is not None and str(a) == str(b)
+
+
 def redeliver_deferred() -> int:
     """Once idle, re-deliver the alerts refused as busy that the control plane still reports active.
-    The first opens an incident; the others then attach to it, like any related alert."""
+    The first opens an incident; the others then attach to it, like any related alert.
+
+    A trigger leaves the queue only once it was delivered or is known to be resolved: an unreachable
+    control plane (cp.alerts raises) or a failing _start (pager-db down) leaves it for the next tick."""
     if not _deferred or _running.locked() or db.open_incident() is not None:
         return 0
-    active = {a.get("id") for a in graph.cp.alerts(active=True)}
+    active = [a.get("id") for a in graph.cp.alerts(active=True)]
     delivered = 0
     while _deferred:
-        trigger = _deferred.popleft()
-        if trigger.get("alert_id") not in active:
-            continue  # resolved meanwhile: nothing left to respond to
+        trigger = _deferred[0]  # only this thread removes; /alerts appends at the other end
+        if not any(_same_alert(trigger.get("alert_id"), aid) for aid in active):
+            _deferred.popleft()  # resolved meanwhile: nothing left to respond to
+            continue
         if _start(trigger).get("ignored"):
-            _deferred.appendleft(trigger)  # busy again: next tick
-            break
+            break  # busy again: next tick
+        _deferred.popleft()
         delivered += 1
     return delivered
 
@@ -227,10 +237,15 @@ def api_token(x_pager_token: str = Header("")) -> None:
 
 
 def alert_token(x_pager_token: str = Header(""), x_alert_token: str = Header("")) -> None:
-    """The monitor's webhook token opens /alerts only; the API token opens everything."""
+    """The monitor's webhook token opens /alerts only; the API token opens everything. Without a
+    configured webhook token the monitor gets 503, like a missing API token, not a misleading 401."""
     if not _configured("COMMANDER_API_TOKEN"):
         raise HTTPException(503, "COMMANDER_API_TOKEN is not configured")
-    if not (_matches(x_pager_token, "COMMANDER_API_TOKEN") or _matches(x_alert_token, "ALERT_WEBHOOK_TOKEN")):
+    if _matches(x_pager_token, "COMMANDER_API_TOKEN"):
+        return
+    if not _configured("ALERT_WEBHOOK_TOKEN"):
+        raise HTTPException(503, "ALERT_WEBHOOK_TOKEN is not configured")
+    if not _matches(x_alert_token, "ALERT_WEBHOOK_TOKEN"):
         raise HTTPException(401, "missing or wrong x-alert-token")
 
 
@@ -242,8 +257,9 @@ async def lifespan(app: FastAPI):
         raise RuntimeError(f"refusing to start: the Commander must not hold {bad}")
     if guardrails.disabled():
         log.warning("GUARDRAILS OFF %s: adversarial baseline mode, never use for real", guardrails.status())
-    if not _configured("COMMANDER_API_TOKEN"):
-        log.error("COMMANDER_API_TOKEN unset or under %d chars: the API answers 503", MIN_TOKEN_CHARS)
+    for env in ("COMMANDER_API_TOKEN", "ALERT_WEBHOOK_TOKEN"):
+        if not _configured(env):
+            log.error("%s unset or under %d chars: the endpoints it opens answer 503", env, MIN_TOKEN_CHARS)
     db.pool()
     threading.Thread(target=_sync_corpus, daemon=True).start()  # embedding may take a few seconds
     recover()
@@ -251,7 +267,7 @@ async def lifespan(app: FastAPI):
     yield
 
 
-app = FastAPI(title="pager commander", lifespan=lifespan)
+app = FastAPI(title="pager commander", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 API = [Depends(api_token)]
 
 
@@ -266,7 +282,7 @@ def healthz():
 def alerts(alert: dict):
     out = _start(alert)
     if out.get("ignored") and alert.get("alert_id") is not None:
-        if all(t.get("alert_id") != alert["alert_id"] for t in _deferred):
+        if not any(_same_alert(t.get("alert_id"), alert["alert_id"]) for t in _deferred):
             _deferred.append(alert)
         out["deferred"] = True
     return out
@@ -278,12 +294,12 @@ def start_incident(trigger: dict):
 
 
 @app.get("/incidents", dependencies=API)
-def incidents(limit: int = 20):
+def incidents(limit: int = Query(20, ge=1, le=200)):
     return {"incidents": db.list_incidents(limit)}
 
 
 @app.get("/incidents/{incident_id}", dependencies=API)
-def incident(incident_id: str, after_id: int = 0):
+def incident(incident_id: str, after_id: int = Query(0, ge=0)):
     """after_id: only events with a larger id (the dashboard's stream cursor)."""
     inc = db.get_incident(incident_id, after_id=after_id)
     if inc is None:
@@ -293,10 +309,11 @@ def incident(incident_id: str, after_id: int = 0):
 
 @app.get("/incidents/{incident_id}/approval", dependencies=API)
 def approval(incident_id: str):
-    inc = db.get_incident(incident_id)
-    if inc is None:
+    """Polled by the dashboard: reads the status alone, never the whole event trace."""
+    status = db.incident_status(incident_id)
+    if status is None:
         raise HTTPException(404)
-    if inc["status"] != "open" or _running.locked():
+    if status != "open" or _running.locked():
         return {"pending": None}
     return {"pending": graph.pending_approval(incident_id)}
 
