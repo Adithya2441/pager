@@ -35,7 +35,7 @@ CONTROL_PLANE_URL = os.environ.get("CONTROL_PLANE_URL", "http://127.0.0.1:7070")
 STATIC = Path(__file__).parent / "static"
 POLL_S = 1.0
 
-app = FastAPI(title="pager dashboard", docs_url=None, redoc_url=None)
+app = FastAPI(title="pager dashboard", docs_url=None, redoc_url=None, openapi_url=None)
 basic = HTTPBasic(realm="pager on-call")
 
 

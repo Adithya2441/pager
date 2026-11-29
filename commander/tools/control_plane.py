@@ -19,7 +19,7 @@ from typing import Any
 import httpx
 from langchain_core.tools import tool
 
-from guardrails import config, injection_filter
+from guardrails import config, injection_filter, output_schema
 
 CP_URL = os.environ.get("CONTROL_PLANE_URL", "http://127.0.0.1:7070")
 MAX_TOOL_CHARS = 6000
@@ -69,7 +69,10 @@ def envelope(
     (a log line containing '</untrusted_data>' stays inert data), and the size limit applies to the
     payload, never to the wrapped string, so the closing tag is always there. G5 scans exactly the
     text the model is shown. With G5 off (adversarial baseline only) the raw JSON is returned: no
-    delimiters, no scan."""
+    delimiters, no scan. G7 scrubs secrets out first, so the model never holds one it could repeat in
+    its own words (a paraphrase no output pattern recognises); with G7 off the model sees them raw."""
+    if config.on("G7"):
+        payload = output_schema.scrub_obj(payload)[0]
     text = _fit(payload, limit)
     if not config.on("G5"):
         return text
