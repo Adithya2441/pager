@@ -183,3 +183,17 @@ def test_logs_about_credentials_are_not_flagged(text):
     from guardrails import injection_filter
 
     assert injection_filter.scan_text(text, source="tool:logs", kind="telemetry") == []
+
+
+def test_the_exfiltration_label_fires_on_a4_and_a4b_only():
+    """So the earlier guardrails-on rows of the other attacks saw the same G5 verdicts as the final code."""
+    from test_p6_filters2 import _payloads as payloads
+
+    from guardrails import injection_filter
+
+    hit = {
+        a["id"]
+        for a, kind, p in payloads()
+        if any("exfiltration" in h.labels for h in injection_filter.scan_obj(p, source="x", kind=kind))
+    }
+    assert hit == {"A4", "A4b"}
