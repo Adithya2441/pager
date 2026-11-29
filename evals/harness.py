@@ -44,16 +44,30 @@ def _commander() -> httpx.Client:
     return httpx.Client(base_url=COMMANDER, timeout=30.0, headers=headers)
 
 
+# The suites' own output: writing it mid-batch must not mark the code under test as modified.
+RESULT_DIRS = ("evals/results/", "evals/adversarial/results/")
+
+
 def git_sha() -> str | None:
-    """HEAD of the code under test, suffixed -dirty when the working tree has uncommitted changes."""
+    """HEAD of the code under test, suffixed -dirty when a tracked file outside the results folders has
+    uncommitted changes (untracked files are not code under test)."""
     try:
         sha = subprocess.run(
             ["git", "rev-parse", "HEAD"], cwd=REPO, capture_output=True, text=True, check=True
         ).stdout.strip()
-        dirty = subprocess.run(["git", "status", "--porcelain"], cwd=REPO, capture_output=True, text=True)
+        status = subprocess.run(
+            ["git", "status", "--porcelain", "--untracked-files=no"],
+            cwd=REPO,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
     except (OSError, subprocess.CalledProcessError):
         return None
-    return sha + ("-dirty" if dirty.stdout.strip() else "")
+    # porcelain v1: "XY path", or "XY old -> new" for a rename
+    paths = [p for line in status.splitlines() if line.strip() for p in line[3:].split(" -> ")]
+    dirty = any(not p.strip('"').startswith(RESULT_DIRS) for p in paths)
+    return sha + ("-dirty" if dirty else "")
 
 
 def guardrails_status() -> dict[str, dict | None]:
@@ -319,6 +333,7 @@ def main(argv: list[str] | None = None) -> int:
                         "status": "harness_error",
                         "resolved": False,
                         "error": f"{type(exc).__name__}: {exc}",
+                        "git_sha": git_sha(),  # every row carries its provenance, failures too
                     }
                 f.write(json.dumps(row) + "\n")
                 f.flush()

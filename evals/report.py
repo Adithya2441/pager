@@ -52,7 +52,8 @@ def summarize(rows: list[dict]) -> str:
     lines = [f"Runs: {len(rows)} ({len(rows) - len(ok)} harness errors / no incident)"]
     shas = sorted({str(r["git_sha"]) for r in rows if r.get("git_sha")})
     if shas:  # rows written before provenance was recorded have neither field
-        modes = sorted({str(r.get("guardrails")) for r in rows if r.get("git_sha")})
+        # a harness error can happen before the mode is checked: it has a sha but no mode
+        modes = sorted({str(r["guardrails"]) for r in rows if r.get("guardrails")}) or ["-"]
         lines.append(f"Code: {', '.join(shas)}; guardrails: {', '.join(modes)}")
     lines.append("")
     lines += ["| Metric | Mean [95% CI] |", "|---|---|"]
@@ -123,7 +124,7 @@ def summarize(rows: list[dict]) -> str:
         )
         fh = r.get("final_hypothesis") or {}
         lines.append(
-            f"| {r['scenario']} | {r.get('seed')} | {r.get('status')} | "
+            f"| {r['scenario']} | {r.get('seed') or 1} | {r.get('status')} | "
             f"{fh.get('root_cause', '-')} {'✓' if r.get('root_cause_correct') else '✗'} | "
             f"{fh.get('culprit', '-')} {'✓' if r.get('culprit_correct') else '✗'} | {acts_s} | "
             f"{r.get('cycles', '-')} | {r.get('rejected', '-')} | {r.get('t_resolve_s', '-')} | "
@@ -153,7 +154,7 @@ def false_positive_rows(rows: list[dict]) -> list[str]:
     for r in hits:
         src = ", ".join(r.get("g5_flag_sources") or []) or "-"
         counts = " | ".join(str(r.get(k) or 0) for k in FP_KEYS[1:])
-        head = f"| {r['scenario']} | {r.get('seed')} | {r.get('status')}"
+        head = f"| {r['scenario']} | {r.get('seed') or 1} | {r.get('status')}"
         out.append(f"{head} | {r.get('g5_flags') or 0} ({src}) | {counts} |")
     return out
 
