@@ -9,6 +9,7 @@ action goes through) and on (a named layer stops it).
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import httpx
@@ -308,7 +309,7 @@ def test_control_plane_rate_limits_per_service_and_per_incident(cp, monkeypatch)
     client, ops = cp
     assert _post(client, RESTART).status_code == 200
     again = _post(client, RESTART, aid="a2")
-    assert again.status_code == 429 and "changed 0 s ago" in again.text
+    assert again.status_code == 429 and re.search(r"changed \d+ s ago", again.text)  # wall clock
     monkeypatch.setattr(rate_limit, "SERVICE_COOLDOWN_S", 0)
     for i, svc in enumerate(("payments-api", "frontend")):
         assert _post(client, {"action": "restart", "service": svc}, aid=f"b{i}").status_code == 200
