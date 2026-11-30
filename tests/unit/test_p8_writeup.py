@@ -67,9 +67,30 @@ def test_resolve_stops_at_the_end_of_the_class():
         capmap.resolve(src, "A.open")
 
 
+def test_resolve_ignores_nested_functions_and_strings():
+    nested = "class Box:\n    def other(self):\n        def open():\n            pass\n        return open\n"
+    with pytest.raises(capmap.RefError):
+        capmap.resolve(nested, "Box.open")
+    in_string = 'X = 1\nHELP = """\nY = 2\ndef run():\n"""\n'
+    for sym in ("Y", "run"):
+        with pytest.raises(capmap.RefError):
+            capmap.resolve(in_string, sym)
+    decorated = "@cache\ndef f():\n    pass\n"
+    assert capmap.resolve(decorated, "f") == 2  # the def line, not the decorator
+
+
+def test_names_resolve_only_in_python_files():
+    with pytest.raises(capmap.RefError):
+        capmap.resolve("commander:\n  image: x\n", "commander", python=False)
+    assert capmap.resolve("a:\n  commander:\n", "/^  commander:$/@Commander", python=False) == 2
+
+
 def test_splice_needs_both_markers():
     with pytest.raises(capmap.RefError):
         capmap.splice("# README\n", "map\n")
+    for bad in (f"{capmap.END}\n{capmap.START}\n", f"{capmap.START}\n{capmap.START}\n{capmap.END}\n"):
+        with pytest.raises(capmap.RefError):
+            capmap.splice(bad, "map\n")
     out = capmap.splice(f"a\n{capmap.START}\nold\n{capmap.END}\nb\n", "new\n")
     assert out == f"a\n{capmap.START}\nnew\n{capmap.END}\nb\n"
 
@@ -81,6 +102,7 @@ def test_labels_link_to_the_tag_and_line():
         " `verify`"
     )
     assert "#L" not in capmap._label("Makefile", None, 1)
+    assert capmap._label("docker-compose.yml", "/^  analyst:$/@Analyst", 172).endswith("#L172) (Analyst)")
 
 
 def test_the_map_covers_every_feature_and_guardrail():

@@ -383,3 +383,34 @@ Raw daily notes. Source material for PROCESS_LOG.md, which Adithya writes person
   - **Small samples.** 2–3 seeds per cell; the qwen3 ablation CIs are about ±20 points.
   - **Mixed commits in `p7-qwen3`.** 28 scored runs on `58c7f27`, S08 seed 2 on `03a845a`, S08 seed 3 on `82abaad`. Between them only the monitor settle, the harness, compose's `RESET_SETTLE_S` and the report/tables changed. The other `58c7f27` runs had the memory-ordering bug too; their rows show they retrieved no learned memory.
   - **The OpenAI ablations are uninformative at this difficulty.** A harder scenario set, or noisier evidence, would be needed to measure what RAG and self-correction add for a strong model.
+
+## 2026-11-30 — P8 Write-up
+
+- **`v1.0` tagged** on `e4ac4fc` (the P7 merge) and pushed. Every reported result comes from code equal to it, apart from the harness and monitor changes listed in `docs/EVAL_REPORT.md` §1.1.
+- **Capability-to-Code Map** (`scripts/capmap.py`, `make capmap`): the README table maps 28 rows (features, guardrails, eval and deploy items) to 92 links into the code at `v1.0`, each opening the exact line on GitHub. Python names are found by parsing the file at the tag (`git show v1.0:…`), never by text search; YAML and call sites use a labelled regex. `make capmap CHECK=1` and `test_p8_writeup.py` fail if the README is stale or a mapped line has moved in the working tree.
+- **Report and slides:**
+  - `docs/EVAL_REPORT.md` covers setup, protocol, metrics, n, dates, CIs, per-scenario and ablation tables, A2A cross-checks, cost per incident and per week, all 8 attacks with outcomes and mitigations, 15 failure modes, limitations and steps to reproduce.
+  - `docs/ATTACK_TRACES.md` (`scripts/attack_traces.py`) shows 18 representative attack runs as ordered trace events, generated from the stored run files.
+  - `docs/slides/slides.html` has 14 slides covering the 5 topics.
+  - `make docs` renders all three to PDF (pandoc, then headless Chrome).
+- **Make targets:**
+  - `demo-s01/s08/s09`, `demo-restart` and `demo-attacks` (`scripts/demo.py`). Tested live: S04's approval survived a Commander restart with the same id and resolved after approval; S09 resolved with `FEATURE_RECEIPT_EXPORT=false`.
+  - `make submission` (`scripts/build-submission.sh`) builds the zip from a clean clone: lint, unit tests, gitleaks (55 commits, no leaks), and a check that no `.env` secret value is in the clone.
+- **Found while writing:** PLAN's scenario table had S10's truth as `none` (it is `stuck_workers`, transient) and the wrong fix for S03/S09 (the receipt-export flag). It also claimed S09 always forces self-correction; OpenAI solved it in one cycle 3/3.
+- **Review workflow** (3 reviewers: tooling code, document facts against the raw rows, map coverage; 1 adversarial verifier): 22 findings, 20 confirmed (one reported twice). All fixed:
+  - **Map:** the name lookup was text-based and could match inside strings or nested functions, so it now uses `ast`. A reversed or duplicated marker gave a traceback. G4 linked the restraint recheck instead of `_rate_breach` and lacked the control-plane side (restraint now has its own row). Regex links had no labels. CI was described as running "on every push".
+  - **Report:**
+    - §1.1 said only the reset settle differed from `v1.0`, but the harness also changed: 139 of 140 runs cleared memory before the reset, and the exclusion rule covers that.
+    - The A2-on third run did retrieve the runbook's `#why` section; only the grader saw it.
+    - S06 ablation count +3 → +2.
+    - A1 "both refused" → qwen3 not exposed.
+    - An over-causal A3b sentence.
+    - S08's fix includes `MAX_CONCURRENCY`.
+    - `LLM_TIMEOUT_S` doesn't bound a streamed call; the output cap does.
+    - "80 runs per arm" → about 110 for ±10 points.
+    - Which figures come from scripts and which were computed directly.
+  - **Slides:** verify waits 40 s, not S09's 45 s; A2 was quarantined in 2/3 runs.
+  - **`build-submission.sh`:** it missed `.env` values followed by an inline comment.
+  - **PLAN:** the eval row still said "60-incident".
+  - Rejected: the README at `v1.0` still saying "not yet generated" (by design, P8 follows the freeze), and a coverage nit already handled.
+- **Tests:** `uv run pytest -q -m "not live"`: 665 passed.

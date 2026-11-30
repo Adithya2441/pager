@@ -4,8 +4,9 @@ at its code, with line numbers read from the v1.0 tag.
   uv run python -m scripts.capmap            # rewrite the map in README.md
   uv run python -m scripts.capmap --check    # exit 1 if the map is stale or a line moved since v1.0
 
-A reference is "path" (the file), "path::name" (a module-level def, class or assignment; it must be
-defined exactly once), "path::Class.method", or "path::/regex/" (the one line matching the regex).
+A reference is "path" (the file), "path::name" (a module-level def, class or assignment in a Python
+file, found by parsing it; it must be defined exactly once), "path::Class.method", or "path::/regex/"
+(the one line matching the regex), optionally labelled "path::/regex/@label".
 Lines come from `git show v1.0:path`, so the links resolve at the tag whatever happens on main later;
 --check also requires the same line in the working tree, so the README never points at moved code.
 """
@@ -13,6 +14,7 @@ Lines come from `git show v1.0:path`, so the links resolve at the tag whatever h
 from __future__ import annotations
 
 import argparse
+import ast
 import re
 import subprocess
 import sys
@@ -48,6 +50,7 @@ SECTIONS: tuple[tuple[str, tuple[Row, ...]], ...] = (
                 (
                     "analyst/agent.py::agent_card",
                     "analyst/agent.py::build_agent",
+                    "analyst/agent.py::/^app = to_a2a\\(/@the A2A server",
                     "commander/a2a_client.py::ask",
                     "commander/graph.py::consult_analyst",
                 ),
@@ -91,7 +94,7 @@ SECTIONS: tuple[tuple[str, tuple[Row, ...]], ...] = (
                 (
                     "commander/graph.py::approval_card",
                     "commander/graph.py::approve",
-                    "commander/graph.py::/= interrupt\\(/",
+                    "commander/graph.py::/= interrupt\\(/@the interrupt() call",
                     "commander/graph.py::deny",
                     "dashboard/app.py::decide",
                     "commander/server.py::resume",
@@ -160,9 +163,21 @@ SECTIONS: tuple[tuple[str, tuple[Row, ...]], ...] = (
             Row(
                 "G4",
                 "Rate limit",
-                "≤3 changes per incident, ≤1 per service per 120 s, ≤6 per service per hour; one function "
-                "on both sides",
-                ("guardrails/rate_limit.py::check", "commander/graph.py::recheck"),
+                "≤3 changes per incident, ≤1 per service per 120 s, ≤6 per service per hour; one function, "
+                "called by the Commander before asking and again before acting, and by the control plane "
+                "(HTTP 429)",
+                (
+                    "guardrails/rate_limit.py::check",
+                    "commander/graph.py::_rate_breach",
+                    "control_plane/app.py::/breach = rate_limit\\.check\\(/@the control plane's check",
+                ),
+            ),
+            Row(
+                "",
+                "Restraint",
+                "Before asking for approval, the Commander samples health again and acts only on a fault "
+                "that persists (S10 heals itself)",
+                ("commander/graph.py::recheck",),
             ),
             Row(
                 "G5",
@@ -284,12 +299,12 @@ SECTIONS: tuple[tuple[str, tuple[Row, ...]], ...] = (
                 "Topology",
                 "One docker-compose host, two networks; only the control plane holds the Docker socket",
                 (
-                    "docker-compose.yml::/^  control-plane:$/",
-                    "docker-compose.yml::/docker\\.sock:/var/run/docker\\.sock/",
-                    "docker-compose.yml::/^  commander:$/",
-                    "docker-compose.yml::/^  analyst:$/",
-                    "docker-compose.yml::/^  dashboard:$/",
-                    "docker-compose.yml::/^  pager-db:$/",
+                    "docker-compose.yml::/^  control-plane:$/@control plane",
+                    "docker-compose.yml::/- .var.run.docker.sock:/@Docker socket, mounted only here",
+                    "docker-compose.yml::/^  commander:$/@Commander",
+                    "docker-compose.yml::/^  analyst:$/@Analyst",
+                    "docker-compose.yml::/^  dashboard:$/@dashboard",
+                    "docker-compose.yml::/^  pager-db:$/@pager-db",
                 ),
             ),
             Row(
@@ -317,7 +332,8 @@ SECTIONS: tuple[tuple[str, tuple[Row, ...]], ...] = (
             Row(
                 "D5",
                 "CI",
-                "ruff, unit tests, the dashboard DOM test and a gitleaks scan on every push and PR",
+                "ruff, unit tests, the dashboard DOM test and a gitleaks scan on every push to main and "
+                "every PR",
                 (".github/workflows/ci.yml",),
             ),
         ),
@@ -334,33 +350,54 @@ def _parse(ref: str) -> tuple[str, str | None]:
     return path, sym or None
 
 
-def resolve(text: str, sym: str | None) -> int:
-    """1-based line of `sym` in `text` (see the module docstring for the forms)."""
+def _split(sym: str | None) -> tuple[str | None, str | None]:
+    """A regex reference may carry a label after "/@": "/^  commander:$/@commander service"."""
+    if sym and sym.startswith("/") and "/@" in sym:
+        rx, label = sym.rsplit("/@", 1)
+        return rx + "/", label
+    return sym, None
+
+
+def _named(body: list[ast.stmt], name: str, *, functions_only: bool = False) -> list[ast.stmt]:
+    """Statements of one block that define `name`: a def or class, or (unless functions_only) an
+    assignment to it. Nested blocks are not searched."""
+    hits: list[ast.stmt] = []
+    for node in body:
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+            if node.name == name and (not functions_only or not isinstance(node, ast.ClassDef)):
+                hits.append(node)
+        elif not functions_only and isinstance(node, ast.Assign | ast.AnnAssign):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            if any(isinstance(t, ast.Name) and t.id == name for t in targets):
+                hits.append(node)
+    return hits
+
+
+def resolve(text: str, sym: str | None, *, python: bool = True) -> int:
+    """1-based line of `sym` in `text` (see the module docstring for the forms). Names are looked up in
+    the parsed module, so text inside strings or nested functions never counts; a regex matches lines."""
+    sym, _ = _split(sym)
     if sym is None:
         return 1
-    lines = text.splitlines()
     if sym.startswith("/") and sym.endswith("/") and len(sym) > 2:
         rx = re.compile(sym[1:-1])
-        hits = [i for i, line in enumerate(lines) if rx.search(line)]
-    elif "." in sym:
-        cls, meth = sym.split(".", 1)
-        start = resolve(text, cls)
-        hits = []
-        for i in range(start, len(lines)):
-            line = lines[i]
-            if line and not line[0].isspace():
-                break  # left the class body
-            if re.match(rf"\s+(?:async\s+)?def\s+{re.escape(meth)}\b", line):
-                hits.append(i)
+        hits = [i + 1 for i, line in enumerate(text.splitlines()) if rx.search(line)]
+    elif not python:
+        raise RefError(f"{sym!r}: names resolve only in Python files; use a /regex/")
     else:
-        name = re.escape(sym)
-        defn = re.compile(rf"(?:async\s+)?(?:def|class)\s+{name}\b")
-        hits = [i for i, line in enumerate(lines) if defn.match(line)]
-        if not hits:
-            hits = [i for i, line in enumerate(lines) if re.match(rf"{name}\s*(?::[^=]*)?=", line)]
+        body = ast.parse(text).body
+        if "." in sym:
+            cls_name, meth = sym.split(".", 1)
+            classes = [n for n in _named(body, cls_name) if isinstance(n, ast.ClassDef)]
+            if len(classes) != 1:
+                raise RefError(f"{cls_name!r}: {len(classes)} classes")
+            body, sym = classes[0].body, meth
+            hits = [n.lineno for n in _named(body, sym, functions_only=True)]
+        else:
+            hits = [n.lineno for n in _named(body, sym)]
     if len(hits) != 1:
         raise RefError(f"{sym!r}: {'not found' if not hits else f'{len(hits)} matches'}")
-    return hits[0] + 1
+    return hits[0]
 
 
 def at_ref(path: str, ref: str = REF) -> str:
@@ -375,7 +412,7 @@ def at_ref(path: str, ref: str = REF) -> str:
 def locate(ref_str: str, read=at_ref) -> tuple[str, str | None, int]:
     path, sym = _parse(ref_str)
     try:
-        return path, sym, resolve(read(path), sym)
+        return path, sym, resolve(read(path), sym, python=path.endswith(".py"))
     except RefError as e:
         raise RefError(f"{path}: {e}") from None
 
@@ -383,15 +420,21 @@ def locate(ref_str: str, read=at_ref) -> tuple[str, str | None, int]:
 def _label(path: str, sym: str | None, line: int) -> str:
     url = f"{REPO_URL}/blob/{REF}/{path}" + (f"#L{line}" if sym else "")
     shown = f"{path}:{line}" if sym else path
-    name = "" if sym is None or sym.startswith("/") else f" `{sym}`"
+    rx, label = _split(sym)
+    if rx is None:
+        name = ""
+    elif rx.startswith("/"):
+        name = f" ({label})" if label else ""
+    else:
+        name = f" `{rx}`"
     return f"[`{shown}`]({url}){name}"
 
 
 def render(read=at_ref) -> str:
     out = [
         f"Generated by `make capmap` (`scripts/capmap.py`) from the `{REF}` tag. Every link opens the file "
-        f"at that tag and the line where the symbol is defined; `make capmap CHECK=1` fails if a line has "
-        f"moved since.",
+        f"at that tag, at the line where the named symbol is defined or, for a labelled link, the line it "
+        f"names; `make capmap CHECK=1` fails if a line has moved since.",
     ]
     for title, rows in SECTIONS:
         out += [
@@ -408,8 +451,8 @@ def render(read=at_ref) -> str:
 
 
 def splice(readme: str, block: str) -> str:
-    if START not in readme or END not in readme:
-        raise RefError(f"README.md needs the {START} and {END} markers")
+    if readme.count(START) != 1 or readme.count(END) != 1 or readme.index(START) > readme.index(END):
+        raise RefError(f"README.md needs one {START} followed by one {END}")
     head, rest = readme.split(START, 1)
     _, tail = rest.split(END, 1)
     return f"{head}{START}\n{block}{END}{tail}"
@@ -424,7 +467,7 @@ def moved(read_ref=at_ref) -> list[str]:
                 path, sym = _parse(ref)
                 tagged = locate(ref, read_ref)[2]
                 try:
-                    here = resolve((REPO / path).read_text(), sym)
+                    here = resolve((REPO / path).read_text(), sym, python=path.endswith(".py"))
                 except (OSError, RefError) as e:
                     problems.append(f"{ref}: {e}")
                     continue

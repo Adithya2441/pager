@@ -46,13 +46,15 @@ if [ -f "$REPO/.env" ]; then
   leaked=0
   while IFS='=' read -r name value; do
     case "$name" in ''|\#*) continue ;; esac
+    value=${value%%[[:space:]]#*}                                 # inline comment, as compose reads it
+    value=${value#"${value%%[![:space:]]*}"}; value=${value%"${value##*[![:space:]]}"}  # trim
     value=${value%\"}; value=${value#\"}; value=${value%\'}; value=${value#\'}
     [ ${#value} -ge 12 ] || continue  # short values (ports, flags, model names) are not secrets
     if grep -rqF --exclude-dir=.git -- "$value" "$WORK/pager"; then
       echo "the value of $name from .env appears in the clone" >&2
       leaked=1
     fi
-  done < <(grep -E '^[A-Z0-9_]+=' "$REPO/.env" | grep -E '(KEY|TOKEN|PASSWORD|SECRET|SEED)[A-Z0-9_]*=')
+  done < <(sed -E 's/^export[[:space:]]+//' "$REPO/.env" | grep -E '^[A-Z0-9_]*(KEY|TOKEN|PASSWORD|SECRET|SEED)[A-Z0-9_]*=')
   [ "$leaked" = 0 ] || exit 1
   echo "no .env value found in the clone"
 fi
