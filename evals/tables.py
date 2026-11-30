@@ -47,6 +47,15 @@ CONDITIONS = (
     Condition(
         "Self-correction off (OpenAI)", "p7-abl-selfcorr-off", "openai", max_cycles=1, baseline="p7-openai"
     ),
+    # OpenAI resolved every run in all three conditions above; qwen3 has the headroom to show an effect.
+    Condition("RAG off (qwen3)", "p7-qwen3-abl-rag-off", "ollama", rag=False, baseline="p7-qwen3"),
+    Condition(
+        "Self-correction off (qwen3)",
+        "p7-qwen3-abl-selfcorr-off",
+        "ollama",
+        max_cycles=1,
+        baseline="p7-qwen3",
+    ),
 )
 
 
