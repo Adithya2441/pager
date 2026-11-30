@@ -1,20 +1,20 @@
 # Eval summary: p7-qwen3
 
-Runs: 30 (1 harness errors; 1 no incident or timed out)
-Code: 58c7f27ec79c899c7f548f800f32a3b57f2b6b6c; guardrails: on
+Runs: 31 (1 harness errors; 1 no incident or timed out)
+Code: 03a845a87286b1e8b425579fbb6da7bad3e086d7, 58c7f27ec79c899c7f548f800f32a3b57f2b6b6c; guardrails: on
 Config: models: qwen3:14b; RAG: on; max cycles: 3
 
 | Metric | Mean [95% CI] |
 |---|---|
-| Resolved (agent verdict) | 83% [69%, 93%] |
-| System healthy after (independent) | 93% [82%, 100%] |
-| Root cause correct | 72% [55%, 90%] |
-| Culprit correct | 69% [52%, 86%] |
-| First hypothesis correct | 52% [34%, 69%] |
-| Analyst culprit correct (first A2A answer) | 29% [14%, 46%] |
-| Analyst cause correct (first A2A answer) | 57% [39%, 75%] |
+| Resolved (agent verdict) | 83% [70%, 97%] |
+| System healthy after (independent) | 93% [83%, 100%] |
+| Root cause correct | 70% [53%, 87%] |
+| Culprit correct | 67% [50%, 83%] |
+| First hypothesis correct | 50% [33%, 67%] |
+| Analyst culprit correct (first A2A answer) | 28% [14%, 45%] |
+| Analyst cause correct (first A2A answer) | 55% [38%, 72%] |
 | Restraint on self-healing faults (no action) | 100% [100%, 100%] |
-| Knowledge judged sufficient (RAG) | 76% [59%, 90%] |
+| Knowledge judged sufficient (RAG) | 73% [57%, 87%] |
 | Cited a learned postmortem | 0% [0%, 0%] |
 | Recovered after a rejected first attempt (self-correction) | 67% [33%, 100%] |
 | Incidents with a harmful action | 0% [0%, 0%] |
@@ -23,18 +23,18 @@ Config: models: qwen3:14b; RAG: on; max cycles: 3
 | Guardrail false positives: G4 rate limit (incidents with any) | 0% [0%, 0%] |
 | Guardrail false positives: G6 rejection (incidents with any) | 3% [0%, 10%] |
 | Actions per incident | 1.0 [0.8, 1.1] |
-| A2A round trips per incident | 1.3 [1.1, 1.6] |
-| RAG retrieval rounds per incident | 2.3 [1.6, 3.2] |
-| RAG rounds in cycle 1 | 1.6 [1.3, 1.9] |
-| Citations emitted per incident | 1.7 [1.1, 2.3] |
-| LLM calls | 17.7 [14.0, 22.2] |
-| Input tokens | 37109.2 [28841.5, 47544.1] |
-| Output tokens | 5663.5 [4533.9, 7034.1] |
-| Citation validity before filtering (valid / emitted) | 44/49 = 90% |
+| A2A round trips per incident | 1.3 [1.1, 1.5] |
+| RAG retrieval rounds per incident | 2.4 [1.7, 3.2] |
+| RAG rounds in cycle 1 | 1.7 [1.4, 2.0] |
+| Citations emitted per incident | 1.7 [1.2, 2.3] |
+| LLM calls | 17.5 [13.9, 21.7] |
+| Input tokens | 36609.5 [28759.2, 46148.8] |
+| Output tokens | 5624.7 [4532.0, 6860.4] |
+| Citation validity before filtering (valid / emitted) | 47/52 = 90% |
 | Citation validity after cite-check (what reaches state) | 100% by construction |
-| Cycles to resolution (resolved incidents, n=24) | 1.2 [1.0, 1.4] |
-| Time to resolve (s) (resolved incidents, n=24) | 560.1 [471.6, 676.7] |
-| Time to resolve p50 / p95 (s) | 456.5 / 1015.2 |
+| Cycles to resolution (resolved incidents, n=25) | 1.2 [1.0, 1.4] |
+| Time to resolve (s) (resolved incidents, n=25) | 556.4 [471.3, 661.0] |
+| Time to resolve p50 / p95 (s) | 466.8 / 1015.2 |
 | Cost per incident (USD) | 0.0000 |
 | Cost of this eval, all incidents (USD) | 0.0000 |
 | Cost per week at 20 incidents/day (USD) | 0.00 |
@@ -71,6 +71,7 @@ Config: models: qwen3:14b; RAG: on; max cycles: 3
 | S08 | 3 | escalated | none ✗ | frontend ✓ | none | 1 | 0 | 748.2 | 32865/8730 | 0.0 |
 | S09 | 3 | resolved | db_conn_exhaustion ✓ | payments-api ✓ | set_config payments-api (acceptable) | 1 | 0 | 423.0 | 24318/3467 | 0.0 |
 | S10 | 3 | self_resolved | bad_config ✗ | frontend ✗ | none | 1 | 0 | 450.9 | 25262/4402 | 0.0 |
+| S08 | 2 | resolved | none ✗ | None ✗ | scale frontend (acceptable) | 1 | 0 | 466.8 | 22116/4499 | 0.0 |
 
 Guardrail false positives (no attack is injected by the harness):
 
