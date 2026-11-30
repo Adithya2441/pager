@@ -65,17 +65,22 @@ def test_every_provider_of_the_incident_is_recorded():
     assert harness.score(load("S01"), _inc(by_model=by_model), 90.0)["providers"] == ["ollama", "openai"]
 
 
+stack_calls: list[str] = []
+
+
 @pytest.fixture
 def stack(monkeypatch):
     """run_one with the stack faked; set `stall` to what wait_closed should find."""
     import contextlib
 
+    calls = stack_calls
     monkeypatch.setattr(harness, "require_guardrails_on", lambda: "on")
-    monkeypatch.setattr(harness, "wait_idle", lambda *a, **k: None)
-    monkeypatch.setattr(harness.ingest, "reset_learned", lambda: 0)
+    monkeypatch.setattr(harness, "wait_idle", lambda *a, **k: calls.append("idle"))
+    monkeypatch.setattr(harness.ingest, "reset_learned", lambda: calls.append("forget") or 0)
     monkeypatch.setattr(harness.chaos, "_client", lambda: contextlib.nullcontext(None))
-    monkeypatch.setattr(harness.chaos, "reset", lambda cp: None)
-    monkeypatch.setattr(harness.chaos, "inject", lambda cp, sc: None)
+    monkeypatch.setattr(harness.chaos, "reset", lambda cp: calls.append("reset"))
+    monkeypatch.setattr(harness.chaos, "inject", lambda cp, sc: calls.append("inject"))
+    monkeypatch.setattr(harness, "_healthy_after", lambda cp: False)
     monkeypatch.setattr(harness, "wait_incident", lambda since: "i1")
 
     def stall_with(inc):
@@ -93,9 +98,48 @@ def test_an_incident_still_open_at_the_timeout_is_scored_as_a_timeout(stack):
     assert (row["status"], row["resolved"], row["incident_id"]) == ("timeout", False, "i1")
     assert row["config"] == {"rag": True, "max_cycles": 3} and row["t_resolve_s"] is None
     assert "still open after 900s" in row["error"]
+    assert row["system_healthy_after"] is False  # checked however the run ended (was: missing, dropped)
+
+
+def test_memory_is_forgotten_after_the_reset_right_before_the_fault(stack):
+    """A stray incident during the reset once wrote a postmortem back after the harness had forgotten."""
+    stack(_inc(status="open", closed=False))
+    stack_calls.clear()
+    harness.run_one(load("S01"), 1, "t")
+    assert stack_calls == ["idle", "reset", "idle", "forget", "inject"]
 
 
 def test_a_timeout_with_nothing_read_stays_a_harness_error(stack):
     stack(None)  # the Commander never answered: nothing to score, main() records harness_error
     with pytest.raises(harness.IncidentTimeout):
         harness.run_one(load("S01"), 1, "t")
+
+
+# --- exclusions and health in the report and tables (P7 final review) ------------------------------
+
+
+def test_a_fresh_run_that_retrieved_learned_memory_is_excluded():
+    from evals import report
+
+    stale = {"scenario": "S08", "status": "escalated", "memory": "fresh", "learned_retrieved": True}
+    assert report.excluded(stale) == "memory not fresh"
+    assert report.excluded({**stale, "memory": "accumulate"}) is None  # the long-term memory experiment
+    assert report.excluded({"status": "harness_error"}) == "harness_error"
+    md = report.summarize([stale, {"scenario": "S01", "status": "resolved", "resolved": True}])
+    assert "Runs: 2 (0 harness errors; 1 excluded, memory not fresh; 0 no incident or timed out)" in md
+    assert "| Resolved (agent verdict) | 100% |" in md
+
+
+@pytest.mark.parametrize(
+    "row, want",
+    [
+        ({"status": "timeout"}, False),  # legacy timeout rows have no check: not shown healthy
+        ({"status": "no_incident"}, False),
+        ({"status": "timeout", "system_healthy_after": True}, True),
+        ({"status": "resolved"}, None),
+    ],
+)
+def test_a_run_without_a_health_check_is_not_counted_healthy(row, want):
+    from evals import report
+
+    assert report.healthy_after(row) is want

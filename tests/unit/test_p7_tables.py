@@ -181,3 +181,19 @@ def test_per_scenario_counts_scored_runs_like_the_headline(tmp_path):
     _write(tmp_path, "base", rows)
     md = tables.build([BASE], tmp_path)
     assert "| S08 | 2/2, 1/2 |" in md  # the re-run replaces the harness error; it is not a third miss
+
+
+def test_recovery_is_not_applicable_with_one_cycle(tmp_path):
+    one = Condition("Self-correction off", "one", "openai", max_cycles=1, baseline="base")
+    _write(tmp_path, "base", [_row(rejected=1), _row("S02", rejected=1, resolved=False)] * 3)
+    _write(tmp_path, "one", [_row(cfg={"rag": True, "max_cycles": 1}, rejected=1, resolved=False)] * 5)
+    md = tables.build([BASE, one], tmp_path)
+    assert md.count(tables.NO_SECOND) == 2  # the headline cell and the ablation cell, not a measured 0%
+
+
+def test_a_stale_memory_run_is_listed_and_excluded(tmp_path):
+    stale = _row("S08", 3, resolved=False, rc=False, memory="fresh", learned_retrieved=True)
+    _write(tmp_path, "base", [_row(), stale])
+    md = tables.build([BASE], tmp_path)
+    assert "| OpenAI | `base` | 2 (1) |" in md and "| memory not fresh | 1/2 |" in md
+    assert "| Resolved (agent verdict) | 100%" in md

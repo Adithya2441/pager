@@ -62,3 +62,10 @@ def test_one_cell_can_be_re_run_under_its_own_seed(monkeypatch, tmp_path):
     assert harness.main(["--scenarios", "S08", "--first-seed", "2", "--tag", "t"]) == 0
     rows = (tmp_path / "t" / "runs.jsonl").read_text().splitlines()
     assert [json.loads(r)["seed"] for r in rows] == [2]
+
+
+def test_compose_passes_the_settle_to_the_control_plane():
+    import yaml
+
+    compose = yaml.safe_load((harness.REPO / "docker-compose.yml").read_text())
+    assert compose["services"]["control-plane"]["environment"]["RESET_SETTLE_S"] == "${RESET_SETTLE_S:-35}"

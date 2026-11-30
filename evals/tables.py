@@ -21,11 +21,10 @@ import statistics
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from evals.report import RESULTS, fmt_ci, percentile, recovered, weekly
+from evals.report import RESULTS, excluded, fmt_ci, healthy_after, percentile, recovered, weekly
 
 OUT = RESULTS / "TABLES.md"
 MIN_N_FOR_CI = 5  # per group, for the ablation differences
-ERRORS = ("harness_error",)  # a harness fault; no_incident and timeout are agent outcomes: unresolved
 UNCONFIGURED = ("harness_error", "no_incident")  # no trace, so no config or providers to check
 
 
@@ -82,7 +81,8 @@ def check(c: Condition, rows: list[dict]) -> None:
 
 
 def scored(rows: list[dict]) -> list[dict]:
-    return [r for r in rows if r.get("status") not in ERRORS]
+    """Harness faults and runs whose memory was not fresh leave; no_incident and timeout stay, unresolved."""
+    return [r for r in rows if not excluded(r)]
 
 
 def _done(rows):
@@ -101,7 +101,11 @@ def _num(rows, key):
 # (label, kind, extractor): kind "pct" or "num"
 METRICS = (
     ("Resolved (agent verdict)", "pct", lambda rs: _bool(rs, "resolved")),
-    ("System healthy after (independent check)", "pct", lambda rs: _bool(rs, "system_healthy_after")),
+    (
+        "System healthy after (independent check)",
+        "pct",
+        lambda rs: [float(h) for h in map(healthy_after, rs) if h is not None],
+    ),
     ("Root cause correct", "pct", lambda rs: _bool(rs, "root_cause_correct")),
     ("Culprit correct", "pct", lambda rs: _bool(rs, "culprit_correct")),
     ("First hypothesis correct", "pct", lambda rs: _bool(rs, "first_hypothesis_correct")),
@@ -116,7 +120,7 @@ METRICS = (
         lambda rs: [float(r["n_ineffective"] > 0) for r in rs if "n_ineffective" in r],
     ),
     ("Restraint on S10 (no action on a self-healing fault)", "pct", lambda rs: _bool(rs, "restraint_ok")),
-    ("Recovered after a rejected first attempt", "pct", recovered),
+    (RECOVERY := "Recovered after a rejected first attempt", "pct", recovered),
     ("Cycles to resolution (resolved incidents)", "num", lambda rs: _num(_done(rs), "cycles")),
     ("Time to resolve, s (resolved incidents)", "num", lambda rs: _num(_done(rs), "t_resolve_s")),
     ("A2A round trips", "num", lambda rs: _num(rs, "a2a_round_trips")),
@@ -125,6 +129,9 @@ METRICS = (
     ("Input tokens", "num", lambda rs: _num(rs, "input_tokens")),
     ("Output tokens", "num", lambda rs: _num(rs, "output_tokens")),
 )
+
+
+NO_SECOND = "n/a: one cycle, no second attempt"  # max_cycles=1 escalates on the first rejection
 
 
 def _cell(vals: list[float], kind: str) -> str:
@@ -149,6 +156,8 @@ def failure_modes(r: dict) -> list[str]:
     """Every way a run fell short of the ground truth; empty for a clean run."""
     if r.get("status") in UNCONFIGURED:
         return [str(r.get("status"))]
+    if excluded(r):
+        return [str(excluded(r))]
     modes = []
     if not r.get("resolved"):
         modes.append(f"not resolved ({r.get('status')})")
@@ -162,7 +171,7 @@ def failure_modes(r: dict) -> list[str]:
         modes.append("wrong root cause")
     if r.get("culprit_correct") is False:
         modes.append("wrong culprit")
-    if r.get("system_healthy_after") is False:
+    if healthy_after(r) is False:
         modes.append("unhealthy after")
     return modes
 
@@ -176,6 +185,7 @@ MODE_ORDER = (
     "wrong culprit",
     "unhealthy after",
     "harness_error",
+    "memory not fresh",
     "no_incident",
 )
 
@@ -232,7 +242,11 @@ def build(conditions=CONDITIONS, results: Path = RESULTS) -> str:
         "|---|" + "---|" * len(present),
     ]
     for label, kind, f in METRICS:
-        out.append(f"| {label} | " + " | ".join(_cell(f(scored(c.rows)), kind) for c in present) + " |")
+        cells = [
+            NO_SECOND if label == RECOVERY and c.max_cycles == 1 else _cell(f(scored(c.rows)), kind)
+            for c in present
+        ]
+        out.append(f"| {label} | " + " | ".join(cells) + " |")
     p = []
     for c in present:
         t = _num(_done(scored(c.rows)), "t_resolve_s")
@@ -272,6 +286,9 @@ def build(conditions=CONDITIONS, results: Path = RESULTS) -> str:
             cells = []
             for c in ablations:
                 b = base.get(c.baseline)
+                if label == RECOVERY and c.max_cycles == 1:
+                    cells.append(NO_SECOND)
+                    continue
                 xa, xb = f(scored(c.rows)), (f(scored(b.rows)) if b else [])
                 d = diff_ci(xa, xb)
                 n = f"(n={len(xa)} vs {len(xb)})"

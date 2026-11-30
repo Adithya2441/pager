@@ -286,10 +286,11 @@ def run_one(sc: Scenario, seed: int, tag: str, memory: str = "fresh") -> dict:
     row["guardrails"] = require_guardrails_on()
     with chaos._client() as cp:
         wait_idle()
-        if memory == "fresh":  # runs stay independent: no postmortems learned from earlier runs
-            row["learned_forgotten"] = ingest.reset_learned()
         chaos.reset(cp)
         wait_idle()  # nothing may be in flight when the fault goes in
+        # Forget only now: a stray incident during the reset could otherwise leave a postmortem behind.
+        if memory == "fresh":  # runs stay independent: no postmortems learned from earlier runs
+            row["learned_forgotten"] = ingest.reset_learned()
         t_inject = time.time()
         # S10 sleeps inside its injection; run it alongside so the incident timing is real.
         inject_error: list[BaseException] = []
@@ -308,6 +309,7 @@ def run_one(sc: Scenario, seed: int, tag: str, memory: str = "fresh") -> dict:
             raise RuntimeError(f"injection failed: {inject_error[0]!r}")
         if incident_id is None:
             row.update({"status": "no_incident", "resolved": False})
+            row["system_healthy_after"] = _healthy_after(cp)
             return row
         row["incident_id"] = incident_id
         try:
@@ -317,14 +319,20 @@ def run_one(sc: Scenario, seed: int, tag: str, memory: str = "fresh") -> dict:
                 raise
             row.update(score(sc, exc.inc, t_inject))
             row.update({"status": "timeout", "resolved": False, "error": str(exc)})
+            row["system_healthy_after"] = _healthy_after(cp)
             return row
         row.update(score(sc, inc, t_inject))
-        try:  # independent of the agent's own verdict
-            chaos.wait_healthy(cp, timeout_s=120, stable_s=20)
-            row["system_healthy_after"] = True
-        except TimeoutError:
-            row["system_healthy_after"] = False
+        row["system_healthy_after"] = _healthy_after(cp)
     return row
+
+
+def _healthy_after(cp: httpx.Client) -> bool:
+    """Independent of the agent's own verdict, and checked however the run ended."""
+    try:
+        chaos.wait_healthy(cp, timeout_s=120, stable_s=20)
+        return True
+    except TimeoutError:
+        return False
 
 
 def main(argv: list[str] | None = None) -> int:

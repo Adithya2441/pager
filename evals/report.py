@@ -52,6 +52,25 @@ def percentile(values: list[float], q: float) -> float | None:
     return s[max(0, math.ceil(len(s) * q / 100) - 1)]
 
 
+def excluded(r: dict) -> str | None:
+    """Why a row leaves the denominators: a harness fault, or a "fresh" run that retrieved a postmortem
+    learned from another incident, which made it no longer independent (P7: a stray alert during the
+    reset wrote one back after the harness had already forgotten the learned rows)."""
+    if r.get("status") == "harness_error":
+        return "harness_error"
+    if r.get("memory") == "fresh" and r.get("learned_retrieved"):
+        return "memory not fresh"
+    return None
+
+
+def healthy_after(r: dict) -> bool | None:
+    """The independent check; a timed-out or unopened run without one counts as not shown healthy."""
+    h = r.get("system_healthy_after")
+    if h is None and r.get("status") in ("timeout", "no_incident"):
+        return False
+    return h
+
+
 def recovered(rows: list[dict]) -> list[float]:
     """Self-correction: of the incidents whose first attempt was rejected, the share still resolved."""
     return [float(bool(r.get("resolved"))) for r in rows if (r.get("rejected") or 0) > 0]
@@ -78,9 +97,15 @@ def fmt_ci(values: list[float], as_pct: bool = True) -> str:
 def summarize(rows: list[dict]) -> str:
     # A run the agent failed (no incident opened, or one still open at the timeout) counts as unresolved;
     # only a harness fault leaves the denominators.
-    ok = [r for r in rows if r.get("status") != "harness_error"]
+    ok = [r for r in rows if not excluded(r)]
     stalls = sum(r.get("status") in ("no_incident", "timeout") for r in ok)
-    lines = [f"Runs: {len(rows)} ({len(rows) - len(ok)} harness errors; {stalls} no incident or timed out)"]
+    errors = sum(excluded(r) == "harness_error" for r in rows)
+    stale = sum(excluded(r) == "memory not fresh" for r in rows)
+    lines = [
+        f"Runs: {len(rows)} ({errors} harness errors; "
+        + (f"{stale} excluded, memory not fresh; " if stale else "")
+        + f"{stalls} no incident or timed out)"
+    ]
     shas = sorted({str(r["git_sha"]) for r in rows if r.get("git_sha")})
     if shas:  # rows written before provenance was recorded have neither field
         # a harness error can happen before the mode is checked: it has a sha but no mode
@@ -102,7 +127,8 @@ def summarize(rows: list[dict]) -> str:
         ("Knowledge judged sufficient (RAG)", "rag_sufficient"),
         ("Cited a learned postmortem", "learned_cited"),
     ]:
-        vals = [float(bool(r[key])) for r in ok if r.get(key) is not None]
+        got = (healthy_after(r) if key == "system_healthy_after" else r.get(key) for r in ok)
+        vals = [float(bool(v)) for v in got if v is not None]
         lines.append(f"| {label} | {fmt_ci(vals)} |")
     lines.append(f"| Recovered after a rejected first attempt (self-correction) | {fmt_ci(recovered(ok))} |")
     acts = [r for r in ok if r.get("n_actions") is not None]
