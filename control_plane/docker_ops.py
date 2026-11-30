@@ -46,11 +46,26 @@ class DockerOps:
                     "exit_code": st.get("ExitCode"),
                     "oom_killed": st.get("OOMKilled", False),
                     "restart_count": c.attrs.get("RestartCount", 0),
+                    "mem_limit_mb": round(c.attrs["HostConfig"]["Memory"] / 2**20)
+                    if c.attrs.get("HostConfig", {}).get("Memory")
+                    else None,
                     "started_at": st.get("StartedAt"),
                     "image_version": c.labels.get("pager.version"),
                 }
             )
         return out
+
+    def oom_events(self):
+        """(service, unix time) for every OOM kill of a demo container, as Docker reports it. Blocks.
+        The State.OOMKilled flag cannot show these: the on-failure policy restarts the container at
+        once, and the new run starts with the flag cleared."""
+        events = self.client.events(
+            decode=True, filters={"type": "container", "event": "oom", "label": SERVICE_LABEL}
+        )
+        for ev in events:
+            attrs = ev.get("Actor", {}).get("Attributes", {})
+            if scope.is_demo_container(attrs) and attrs.get(SERVICE_LABEL):
+                yield attrs[SERVICE_LABEL], float(ev.get("time", time.time()))
 
     def logs(self, service: str, since_s: int = 300, limit: int = 200) -> list[dict]:
         since = int(time.time() - since_s)
