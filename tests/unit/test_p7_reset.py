@@ -4,7 +4,9 @@ recreate returned. One of those strays outlasted the harness's 10-minute idle wa
 
 from __future__ import annotations
 
+import contextlib
 import inspect
+import json
 import time
 
 from test_p6_infra import ADMIN, cp  # noqa: F401
@@ -50,3 +52,13 @@ def test_the_reset_call_waits_longer_than_the_settle():
 
 def test_the_idle_wait_is_as_long_as_an_incident_may_take():
     assert inspect.signature(harness.wait_idle).parameters["timeout_s"].default == harness.INCIDENT_TIMEOUT_S
+
+
+def test_one_cell_can_be_re_run_under_its_own_seed(monkeypatch, tmp_path):
+    monkeypatch.setattr(harness, "RESULTS", tmp_path)
+    monkeypatch.setattr(harness, "run_one", lambda sc, seed, tag, memory: {"scenario": sc.id, "seed": seed})
+    monkeypatch.setattr(harness.chaos, "_client", contextlib.nullcontext)
+    monkeypatch.setattr(harness.chaos, "reset", lambda c: None)
+    assert harness.main(["--scenarios", "S08", "--first-seed", "2", "--tag", "t"]) == 0
+    rows = (tmp_path / "t" / "runs.jsonl").read_text().splitlines()
+    assert [json.loads(r)["seed"] for r in rows] == [2]

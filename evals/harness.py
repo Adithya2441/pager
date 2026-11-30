@@ -331,6 +331,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="evals.harness")
     ap.add_argument("--scenarios", nargs="*", help="default: all")
     ap.add_argument("--seeds", type=int, default=1)
+    ap.add_argument("--first-seed", type=int, default=1, help="label of the first seed (to re-run one cell)")
     ap.add_argument("--tag", required=True)
     ap.add_argument(
         "--memory",
@@ -344,7 +345,7 @@ def main(argv: list[str] | None = None) -> int:
     out_dir = RESULTS / a.tag
     out_dir.mkdir(parents=True, exist_ok=True)
     with (out_dir / "runs.jsonl").open("a") as f:
-        for seed in range(1, a.seeds + 1):
+        for seed in range(a.first_seed, a.first_seed + a.seeds):
             for sc in scenarios:
                 try:
                     row = run_one(sc, seed, a.tag, a.memory)
