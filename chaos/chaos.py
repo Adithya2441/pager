@@ -33,7 +33,7 @@ def _client() -> httpx.Client:
 
 
 def reset(c: httpx.Client) -> None:
-    c.post("/admin/reset").raise_for_status()
+    c.post("/admin/reset", timeout=180.0).raise_for_status()  # recreates every container, then settles
     wait_healthy(c, timeout_s=120, stable_s=15)
 
 

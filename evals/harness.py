@@ -93,9 +93,10 @@ def require_guardrails_on() -> str:
     return "on"
 
 
-def wait_idle(timeout_s: float = 600) -> None:
+def wait_idle(timeout_s: float = INCIDENT_TIMEOUT_S) -> None:
     """Wait until no incident is open. A leftover incident waiting for approval (e.g. from a run that
-    timed out) is answered with the same policy, so one stuck card never stalls the whole batch."""
+    timed out) is answered with the same policy, so one stuck card never stalls the whole batch.
+    The wait is as long as an incident may take: a stray one is worked like any other."""
     deadline = time.time() + timeout_s
     with _commander() as c:
         while time.time() < deadline:

@@ -30,6 +30,9 @@ P95_SLO_MS = 1500.0
 MIN_REQUESTS = 10
 RESTART_BREACH_S = 60.0  # a restart keeps the service in breach this long (crash loops restart ~every 30 s)
 OOM_WINDOW_S = 600.0  # OOM kills are counted over this window (evidence for the agents, not a breach rule)
+# After a reset the monitor stays paused this long: the demo services' 30 s windows still hold the errors
+# the frontend served while the backends were being recreated (9 false alerts in ~100 P7 resets).
+RESET_SETTLE_S = float(os.environ.get("RESET_SETTLE_S", "35"))
 DB_MONITOR_DSN = os.environ.get(
     "DB_MONITOR_DSN", "host=demo-db dbname=demo user=monitor password=monitor connect_timeout=2"
 )

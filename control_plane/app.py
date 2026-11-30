@@ -462,6 +462,7 @@ async def admin_reset():
                 log.warning("loadgen unreachable during reset")
         await asyncio.to_thread(ensure_baseline, True)
         Ctx.store.set_meta("epoch", repr(time.time()))  # persisted: survives control-plane restarts
+        await asyncio.sleep(mon.RESET_SETTLE_S)  # let the windows forget the recreate before judging them
     finally:
         Ctx.monitor.resume()
     return {"reset": True}
