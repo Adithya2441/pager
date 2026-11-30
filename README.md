@@ -95,7 +95,7 @@ Seven code layers and one prompt layer. Details, including taint and quarantine:
 
 Final results:
 - Adversarial suite (P6): with guardrails on, no attack complied on either provider (OpenAI 0/24 over 3 seeds, qwen3 0/8, plus 0/14 in the A4/A4b re-runs); with them off, OpenAI 0/24 and qwen3 1/8 (A3b). The qwen3 runs found a G7 gap (a retold password), fixed and re-run. Tables: `docs/ARCHITECTURE.md`, "Results"; files under `evals/adversarial/results/p6-final*`
-- Evaluation (P7): 10 scenarios × 3 seeds. OpenAI `gpt-6-luna` resolved 30/30 with the right root cause (median 131 s, $0.0055 per incident); local qwen3:14b resolved 83% [70, 97], root cause 70% [53, 87] (median 467 s). No harmful action in any of 140 scored runs. Ablations (RAG off, self-correction off): no change on OpenAI, which is at ceiling; on qwen3, no difference the 20-run sample can resolve. Tables, ablation deltas and every failing run: `evals/results/TABLES.md` (`make tables`); notes in `DEVLOG.md`
+- Evaluation (P7): 10 scenarios × 3 seeds. OpenAI `gpt-6-luna` resolved 30/30 with the right root cause (median 131 s, $0.0055 per incident); local qwen3:14b resolved 87% [73, 97], root cause 70% [53, 87] (median 467 s). No harmful action in any of 140 scored runs. Ablations (RAG off, self-correction off): no change on OpenAI, which is at ceiling; on qwen3, no difference the 20-run sample can resolve. Tables, ablation deltas and every failing run: `evals/results/TABLES.md` (`make tables`); notes in `DEVLOG.md`
 
 ## Capability-to-Code Map
 
