@@ -508,6 +508,7 @@ def test_harness_row_records_mode_and_git_sha(monkeypatch):
     monkeypatch.setattr(harness, "wait_idle", lambda: None)
     monkeypatch.setattr(harness, "wait_incident", lambda since: None)
     monkeypatch.setattr(harness.ingest, "reset_learned", lambda: 0)
+    monkeypatch.setattr(harness, "_healthy_after", lambda cp: True)
     row = harness.run_one(load("S01"), 1, "t")
     assert (row["guardrails"], row["git_sha"], row["status"]) == ("on", "abc123", "no_incident")
 

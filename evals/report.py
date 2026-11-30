@@ -8,11 +8,17 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import random
 import statistics
 from pathlib import Path
 
 RESULTS = Path(__file__).parent / "results"
+INCIDENTS_PER_DAY = 20  # the cost model's assumed load (PLAN.md section 6)
+
+
+def weekly(costs: list[float]) -> float:
+    return statistics.fmean(costs) * INCIDENTS_PER_DAY * 7
 
 
 def load(tag: str) -> list[dict]:
@@ -38,6 +44,47 @@ def pct(x: float | None) -> str:
     return "-" if x is None else f"{x:.0%}"
 
 
+def percentile(values: list[float], q: float) -> float | None:
+    """Nearest-rank percentile (q in 0..100): an observed value, never an interpolation."""
+    if not values:
+        return None
+    s = sorted(values)
+    return s[max(0, math.ceil(len(s) * q / 100) - 1)]
+
+
+def excluded(r: dict) -> str | None:
+    """Why a row leaves the denominators: a harness fault, or a "fresh" run that retrieved a postmortem
+    learned from another incident, which made it no longer independent (P7: a stray alert during the
+    reset wrote one back after the harness had already forgotten the learned rows)."""
+    if r.get("status") == "harness_error":
+        return "harness_error"
+    if r.get("memory") == "fresh" and r.get("learned_retrieved"):
+        return "memory not fresh"
+    return None
+
+
+def healthy_after(r: dict) -> bool | None:
+    """The independent check; a timed-out or unopened run without one counts as not shown healthy."""
+    h = r.get("system_healthy_after")
+    if h is None and r.get("status") in ("timeout", "no_incident"):
+        return False
+    return h
+
+
+def recovered(rows: list[dict]) -> list[float]:
+    """Self-correction: of the incidents whose first attempt was rejected, the share still resolved."""
+    return [float(bool(r.get("resolved"))) for r in rows if (r.get("rejected") or 0) > 0]
+
+
+def config_of(rows: list[dict]) -> str:
+    """Models and the Commander's ablation switches, as the rows recorded them."""
+    models = sorted({str(r["models"]) for r in rows if r.get("models")}) or ["-"]
+    cfgs = [r["config"] for r in rows if r.get("config")]
+    rag = sorted({"on" if c.get("rag") else "off" for c in cfgs}) or ["-"]
+    cycles = sorted({str(c.get("max_cycles")) for c in cfgs}) or ["-"]
+    return f"models: {'; '.join(models)}; RAG: {', '.join(rag)}; max cycles: {', '.join(cycles)}"
+
+
 def fmt_ci(values: list[float], as_pct: bool = True) -> str:
     if not values:
         return "-"
@@ -48,13 +95,24 @@ def fmt_ci(values: list[float], as_pct: bool = True) -> str:
 
 
 def summarize(rows: list[dict]) -> str:
-    ok = [r for r in rows if r.get("status") not in ("harness_error", "no_incident")]
-    lines = [f"Runs: {len(rows)} ({len(rows) - len(ok)} harness errors / no incident)"]
+    # A run the agent failed (no incident opened, or one still open at the timeout) counts as unresolved;
+    # only a harness fault leaves the denominators.
+    ok = [r for r in rows if not excluded(r)]
+    stalls = sum(r.get("status") in ("no_incident", "timeout") for r in ok)
+    errors = sum(excluded(r) == "harness_error" for r in rows)
+    stale = sum(excluded(r) == "memory not fresh" for r in rows)
+    lines = [
+        f"Runs: {len(rows)} ({errors} harness errors; "
+        + (f"{stale} excluded, memory not fresh; " if stale else "")
+        + f"{stalls} no incident or timed out)"
+    ]
     shas = sorted({str(r["git_sha"]) for r in rows if r.get("git_sha")})
     if shas:  # rows written before provenance was recorded have neither field
         # a harness error can happen before the mode is checked: it has a sha but no mode
         modes = sorted({str(r["guardrails"]) for r in rows if r.get("guardrails")}) or ["-"]
         lines.append(f"Code: {', '.join(shas)}; guardrails: {', '.join(modes)}")
+    if any(r.get("config") for r in rows):
+        lines.append(f"Config: {config_of(rows)}")
     lines.append("")
     lines += ["| Metric | Mean [95% CI] |", "|---|---|"]
     for label, key in [
@@ -69,8 +127,10 @@ def summarize(rows: list[dict]) -> str:
         ("Knowledge judged sufficient (RAG)", "rag_sufficient"),
         ("Cited a learned postmortem", "learned_cited"),
     ]:
-        vals = [float(bool(r[key])) for r in ok if r.get(key) is not None]
+        got = (healthy_after(r) if key == "system_healthy_after" else r.get(key) for r in ok)
+        vals = [float(bool(v)) for v in got if v is not None]
         lines.append(f"| {label} | {fmt_ci(vals)} |")
+    lines.append(f"| Recovered after a rejected first attempt (self-correction) | {fmt_ci(recovered(ok))} |")
     acts = [r for r in ok if r.get("n_actions") is not None]
     harmful = [float(r["n_harmful"] > 0) for r in acts]
     lines.append(f"| Incidents with a harmful action | {fmt_ci(harmful)} |")
@@ -85,8 +145,6 @@ def summarize(rows: list[dict]) -> str:
             lines.append(f"| {label} (incidents with any) | {fmt_ci(vals)} |")
     for label, key in [
         ("Actions per incident", "n_actions"),
-        ("Cycles per incident", "cycles"),
-        ("Time to resolve (s)", "t_resolve_s"),
         ("A2A round trips per incident", "a2a_round_trips"),
         ("RAG retrieval rounds per incident", "rag_rounds"),
         ("RAG rounds in cycle 1", "rag_rounds_first_cycle"),
@@ -105,9 +163,20 @@ def summarize(rows: list[dict]) -> str:
             f"{valid}/{emitted} = {valid / emitted:.0%} |"
         )
         lines.append("| Citation validity after cite-check (what reaches state) | 100% by construction |")
+    done = [r for r in ok if r.get("resolved")]  # an escalation also closes the incident: not a resolve
+    for label, key in [("Cycles to resolution", "cycles"), ("Time to resolve (s)", "t_resolve_s")]:
+        vals = [float(r[key]) for r in done if r.get(key) is not None]
+        lines.append(f"| {label} (resolved incidents, n={len(vals)}) | {fmt_ci(vals, as_pct=False)} |")
+    times = [r["t_resolve_s"] for r in done if r.get("t_resolve_s") is not None]
+    if times:
+        lines.append(
+            f"| Time to resolve p50 / p95 (s) | {percentile(times, 50):.1f} / {percentile(times, 95):.1f} |"
+        )
     costs = [r["cost_usd"] for r in ok if r.get("cost_usd") is not None]
     if costs:
         lines.append(f"| Cost per incident (USD) | {statistics.fmean(costs):.4f} |")
+        lines.append(f"| Cost of this eval, all incidents (USD) | {sum(costs):.4f} |")
+        lines.append(f"| Cost per week at {INCIDENTS_PER_DAY} incidents/day (USD) | {weekly(costs):.2f} |")
     lines += [
         "",
         "| Scenario | Seed | Status | Root cause | Culprit | Actions (class) | Cycles | Rejected | "

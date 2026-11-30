@@ -104,6 +104,9 @@ def _slim_summary(s: dict | None) -> dict | None:
         "health",
         "failing_checks",
         "rss_mb",
+        "mem_limit_mb",
+        "oom_kills_10m",
+        "last_oom_s_ago",
     )
     return {k: s.get(k) for k in keep}
 

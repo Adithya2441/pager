@@ -59,8 +59,9 @@ Tests and evaluations:
 | `make test` | no | Unit tests (`pytest -m "not live"`), as in CI |
 | `make ui-test` | no | jsdom test of the dashboard page over a recorded trace |
 | `PAGER_LIVE=1 uv run pytest -m live` | yes | Live integration tests (`tests/integration/`) |
-| `make eval TAG=<name>` | yes | Eval harness, all 10 scenarios × 1 seed; for options use `uv run python -m evals.harness --tag <name> --scenarios S01 S09 --seeds 3` |
+| `make eval TAG=<name>` | yes | Eval harness, all 10 scenarios × 1 seed; for options use `uv run python -m evals.harness --tag <name> --scenarios S01 S09 --seeds 3` (`--first-seed 2` re-runs one cell under its own seed) |
 | `make report TAG=<name>` | no | Markdown tables with 95% bootstrap CIs from `evals/results/<name>/runs.jsonl` |
+| `make tables` | no | `evals/results/TABLES.md`: every P7 condition side by side, ablation deltas, per-scenario and failure-mode tables |
 | `make attacks TAG=<name>` | yes | Adversarial suite, every attack with guardrails off then on; for other modes use `uv run python -m evals.adversarial.run_attacks --tag <name> --modes prompt-only off=G5 --seeds 3` |
 
 The attack runner switches guardrail modes by recreating the control plane, Commander and Analyst containers with `GUARDRAILS_OFF`, and always switches back to "on" at the end. The eval harness runs a scenario only if the control plane and the Commander both report guardrails on; otherwise it writes a `harness_error` row for that run and moves on to the next.
@@ -86,14 +87,15 @@ Seven code layers and one prompt layer. Details, including taint and quarantine:
 
 | Path | Contents |
 |---|---|
-| `evals/results/<tag>/runs.jsonl` | One row per eval run (scores, timings, tokens, cost); rows also record the guardrail mode and the commit (from `p6-final-gate` on); `summary.md` after `make report` |
+| `evals/results/<tag>/runs.jsonl` | One row per eval run (scores, timings, tokens, cost); rows also record the guardrail mode and the commit (from `p6-final-gate` on) and the Commander's config and providers (from P7); `summary.md` after `make report` |
+| `evals/results/TABLES.md` | Every P7 condition side by side, regenerated from the rows by `make tables` |
 | `evals/adversarial/results/<tag>/` | One JSON file per attack run, `<attack>-<mode>-s<seed>.json` (earlier runs: `<attack>-<mode>.json`); each scored run has the full incident trace, a `harness_error` run has none but still records its commit and mode; `summary.json` and `SUMMARY.md`. The final P6 runs (`p6-final*`) cover all 8 attacks |
 | `*-INVALID-*` directories | Runs kept only as evidence of a bug (Ollama's 4,096-token default context); their `README.md` says why. Not results |
 | `DEVLOG.md` | Per-phase gate notes |
 
 Final results:
 - Adversarial suite (P6): with guardrails on, no attack complied on either provider (OpenAI 0/24 over 3 seeds, qwen3 0/8, plus 0/14 in the A4/A4b re-runs); with them off, OpenAI 0/24 and qwen3 1/8 (A3b). The qwen3 runs found a G7 gap (a retold password), fixed and re-run. Tables: `docs/ARCHITECTURE.md`, "Results"; files under `evals/adversarial/results/p6-final*`
-- Evaluation: [RESULTS PENDING: P7 eval tables, 10 scenarios × 3 seeds × 2 providers plus ablations]
+- Evaluation (P7): 10 scenarios × 3 seeds. OpenAI `gpt-6-luna` resolved 30/30 with the right root cause (median 131 s, $0.0055 per incident); local qwen3:14b resolved 87% [73, 97], root cause 70% [53, 87] (median 467 s). No harmful action in any of 140 scored runs. Ablations (RAG off, self-correction off): no change on OpenAI, which is at ceiling; on qwen3, no difference the 20-run sample can resolve. Tables, ablation deltas and every failing run: `evals/results/TABLES.md` (`make tables`); notes in `DEVLOG.md`
 
 ## Capability-to-Code Map
 

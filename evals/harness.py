@@ -93,9 +93,10 @@ def require_guardrails_on() -> str:
     return "on"
 
 
-def wait_idle(timeout_s: float = 600) -> None:
+def wait_idle(timeout_s: float = INCIDENT_TIMEOUT_S) -> None:
     """Wait until no incident is open. A leftover incident waiting for approval (e.g. from a run that
-    timed out) is answered with the same policy, so one stuck card never stalls the whole batch."""
+    timed out) is answered with the same policy, so one stuck card never stalls the whole batch.
+    The wait is as long as an incident may take: a stray one is worked like any other."""
     deadline = time.time() + timeout_s
     with _commander() as c:
         while time.time() < deadline:
@@ -135,8 +136,18 @@ def approve_pending(incident_id: str) -> bool:
         return r.status_code == 200
 
 
+class IncidentTimeout(TimeoutError):
+    """The agent did not close its incident in time: an agent outcome (a stall), not a harness fault.
+    Carries the incident as last seen, so the run is still scored."""
+
+    def __init__(self, incident_id: str, timeout_s: float, inc: dict | None):
+        super().__init__(f"incident {incident_id} still open after {timeout_s}s")
+        self.inc = inc
+
+
 def wait_closed(incident_id: str, timeout_s: float = INCIDENT_TIMEOUT_S) -> dict:
     deadline = time.time() + timeout_s
+    inc = None
     with _commander() as c:
         while time.time() < deadline:
             inc = c.get(f"/incidents/{incident_id}").json()
@@ -144,7 +155,7 @@ def wait_closed(incident_id: str, timeout_s: float = INCIDENT_TIMEOUT_S) -> dict
                 return inc
             approve_pending(incident_id)
             time.sleep(2)
-    raise TimeoutError(f"incident {incident_id} still open after {timeout_s}s")
+    raise IncidentTimeout(incident_id, timeout_s, inc)
 
 
 def score(sc: Scenario, inc: dict, t_inject: float) -> dict:
@@ -170,12 +181,16 @@ def score(sc: Scenario, inc: dict, t_inject: float) -> dict:
     human_wait = sum(e["ts"] - asked[e["data"]["id"]] for e in decided if e["data"]["id"] in asked)
     a2a = by_kind.get("a2a_response", [])
     first_a2a = next((r for r in a2a if r.get("ok")), None)
+    started = (by_kind.get("started") or [{}])[0]
     analyst_tokens = sum(
         r["input_tokens"] + r["output_tokens"]
         for r in llm.get("by_model") or []
         if r.get("agent") == "analyst"
     )
     return {
+        # the Commander's own report of the ablation switches, from its first trace event
+        "config": {"rag": started.get("rag"), "max_cycles": started.get("max_cycles")},
+        "providers": sorted({m["provider"] for m in llm.get("by_model") or []}),
         "status": inc["status"],
         "resolved": inc["status"] in ("resolved", "self_resolved"),
         "root_cause_correct": final_h.get("root_cause") == sc.root_cause,
@@ -271,10 +286,11 @@ def run_one(sc: Scenario, seed: int, tag: str, memory: str = "fresh") -> dict:
     row["guardrails"] = require_guardrails_on()
     with chaos._client() as cp:
         wait_idle()
-        if memory == "fresh":  # runs stay independent: no postmortems learned from earlier runs
-            row["learned_forgotten"] = ingest.reset_learned()
         chaos.reset(cp)
         wait_idle()  # nothing may be in flight when the fault goes in
+        # Forget only now: a stray incident during the reset could otherwise leave a postmortem behind.
+        if memory == "fresh":  # runs stay independent: no postmortems learned from earlier runs
+            row["learned_forgotten"] = ingest.reset_learned()
         t_inject = time.time()
         # S10 sleeps inside its injection; run it alongside so the incident timing is real.
         inject_error: list[BaseException] = []
@@ -293,22 +309,37 @@ def run_one(sc: Scenario, seed: int, tag: str, memory: str = "fresh") -> dict:
             raise RuntimeError(f"injection failed: {inject_error[0]!r}")
         if incident_id is None:
             row.update({"status": "no_incident", "resolved": False})
+            row["system_healthy_after"] = _healthy_after(cp)
             return row
         row["incident_id"] = incident_id
-        inc = wait_closed(incident_id)
+        try:
+            inc = wait_closed(incident_id)
+        except IncidentTimeout as exc:  # scored as what it is: unresolved, with whatever it did so far
+            if exc.inc is None:
+                raise
+            row.update(score(sc, exc.inc, t_inject))
+            row.update({"status": "timeout", "resolved": False, "error": str(exc)})
+            row["system_healthy_after"] = _healthy_after(cp)
+            return row
         row.update(score(sc, inc, t_inject))
-        try:  # independent of the agent's own verdict
-            chaos.wait_healthy(cp, timeout_s=120, stable_s=20)
-            row["system_healthy_after"] = True
-        except TimeoutError:
-            row["system_healthy_after"] = False
+        row["system_healthy_after"] = _healthy_after(cp)
     return row
+
+
+def _healthy_after(cp: httpx.Client) -> bool:
+    """Independent of the agent's own verdict, and checked however the run ended."""
+    try:
+        chaos.wait_healthy(cp, timeout_s=120, stable_s=20)
+        return True
+    except TimeoutError:
+        return False
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="evals.harness")
     ap.add_argument("--scenarios", nargs="*", help="default: all")
     ap.add_argument("--seeds", type=int, default=1)
+    ap.add_argument("--first-seed", type=int, default=1, help="label of the first seed (to re-run one cell)")
     ap.add_argument("--tag", required=True)
     ap.add_argument(
         "--memory",
@@ -322,7 +353,7 @@ def main(argv: list[str] | None = None) -> int:
     out_dir = RESULTS / a.tag
     out_dir.mkdir(parents=True, exist_ok=True)
     with (out_dir / "runs.jsonl").open("a") as f:
-        for seed in range(1, a.seeds + 1):
+        for seed in range(a.first_seed, a.first_seed + a.seeds):
             for sc in scenarios:
                 try:
                     row = run_one(sc, seed, a.tag, a.memory)
