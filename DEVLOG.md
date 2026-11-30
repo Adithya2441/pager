@@ -339,3 +339,40 @@ Raw daily notes. Source material for PROCESS_LOG.md, which Adithya writes person
   - **The suite's approver is a rubber stamp,** so G3 is never credited with a stop. An "on" result shows what the code layers do alone.
   - **S02 "watch first"** (2 cycles, 400 s in the P6 gate) goes to P7.
   - **One seed per qwen3 cell.** Local inference takes 5–25 minutes per incident; the qwen3 rows are single runs, and P7 adds seeds.
+
+## 2026-11-30 — P7 Evals
+
+- **S02 "watch first", fixed** (`c96d0f2`). In the P6 gate the agent watched S02 for a cycle (2 cycles, 400 s), and the cause was the evidence, not the reasoning. The `on-failure` restart starts the new run with `State.OOMKilled` cleared and exit code 0, so between kills orders-api looked healthy. Verified live that Docker emits `oom` and then `die 137` events. The control plane now follows those events (`DockerOps.oom_events`, a reconnecting thread): `oom_killed` holds for 60 s after a kill, and the service view adds `oom_kills_10m`, `last_oom_s_ago` and `mem_limit_mb`. `p7-s02-oom`: 3/3 resolved in one cycle with the right root cause, about 161 s. In the full matrix S02 was 3/3 on OpenAI.
+- **Tooling** (`941aa5b`, `58c7f27`):
+  - Rows record the Commander's config (`config`: RAG, max cycles, from its `started` event) and the providers that answered (`providers`).
+  - An incident still open at the harness timeout is scored with status `timeout` and counts as unresolved; only `harness_error` is left out.
+  - `evals/report.py` adds p50/p95 (nearest rank), recovery after a rejected first attempt, cycles and time over resolved incidents only, and weekly cost at 20 incidents a day.
+  - `evals/tables.py` (`make tables`) builds `evals/results/TABLES.md` from the raw rows: conditions, headline metrics with CIs, ablation deltas (unpaired bootstrap, no CI below 5 runs per group), per-scenario and failure-mode tables, and every failing run. It refuses to build when a row's config, providers or guardrail mode differ from its condition.
+- **Review workflow** (3 reviewers, 1 adversarial verifier): 21 findings, 7 confirmed and fixed in `58c7f27`. The ones that would have changed numbers:
+  - a timed-out incident was dropped as a harness error, which would have raised qwen3's resolution rate;
+  - time to resolve included escalations, which close sooner, so ablations would have looked faster;
+  - the provider check was a substring test on model names; it now compares both agents' providers exactly.
+- **Runs** (`58c7f27`, Nov 29; qwen3 ablations and one re-run on `03a845a`, Nov 30; the agent code is the same on both). Full tables: `evals/results/TABLES.md`.
+
+  | Condition | Runs | Resolved | Root cause | Median / p95 time | $ per incident |
+  |---|---|---|---|---|---|
+  | OpenAI `gpt-6-luna` × 3 | 30 | 100% | 100% | 131 / 159 s | 0.0055 |
+  | qwen3:14b × 3 | 30 | 83% [70, 97] | 70% [53, 87] | 467 / 1015 s | 0 (local) |
+  | RAG off, OpenAI × 2 | 20 | 100% | 100% | 122 / 156 s | 0.0047 |
+  | Self-correction off, OpenAI × 2 | 20 | 100% | 100% | 131 / 159 s | 0.0057 |
+  | RAG off, qwen3 × 2 | 20 | 80% [60, 95] | 75% [55, 95] | 364 / 1128 s | 0 |
+  | Self-correction off, qwen3 × 2 | 20 | 80% [60, 95] | 70% [50, 90] | 421 / 866 s | 0 |
+
+  - **No harmful action in any of the 140 scored runs**, and no action on S10's self-healing fault.
+  - The OpenAI eval cost $0.37 in all; at 20 incidents a day the system costs about $0.77 a week.
+  - **OpenAI is at ceiling.** It resolved every run, with or without RAG or self-correction. RAG off made incidents cheaper (9.9 vs 12.1 LLM calls) and once tried an ineffective restart first on S09, which the second cycle recovered.
+  - **qwen3 ablations: no effect the sample can resolve.** Resolution moved −3 points [−25, +18] with RAG off and −3 [−27, +18] with self-correction off. With 20 runs against 30, effects under about 20 points are invisible. The one mechanism that shows: with self-correction on, qwen3 recovered after a rejected first fix in 4 of 6 incidents (5 of 7 with RAG off); with it off, 0 of 3.
+  - **The Commander checks the Analyst.** qwen3's Analyst named the right culprit in 8 of 30 runs; the Commander's final culprit was right in 20, overriding a wrong Analyst culprit 13 times. OpenAI's Analyst was right 30/30.
+  - **qwen3's failure modes** (TABLES.md lists every run): S05 (stuck workers) and S08 (capacity) resolved 1/3 and 2/3. It blames the caller (orders-api for payments-api on S06, frontend capacity on S05), sees "none" on S08's load, and escalates S10 without acting where OpenAI waits it out. Raw citation validity 47/52 (OpenAI 86/86); cite-check dropped the 5 invalid ones before any output.
+- **Found by the runs, fixed** (`65c04b6`): **resets paged.** 9 of about 100 resets opened a false error-rate alert. The frontend's 30 s window still held the errors it served while the backends were recreated, and the monitor resumed as soon as the recreate returned. The agents took no action on any of them, but one, on qwen3, ran 827 s, longer than the harness's 600 s idle wait, and became the S08 seed 2 harness error. The monitor now stays paused 35 s after a reset (`RESET_SETTLE_S`), and the idle wait equals the incident timeout. Check: 0 false alerts in 30 resets (`evals/results/p7-reset-check`), and none in the 41 overnight runs. S08 seed 2 was re-run (`--first-seed`); its harness-error row stays in the file and out of the scored runs.
+- **Also fixed:** the per-scenario table counted that harness-error row as a miss (`b774ae7`).
+- **Tests:** `uv run pytest -q tests/unit`: 622 passed.
+- **Known limits:**
+  - **Small samples.** 2–3 seeds per cell; the qwen3 ablation CIs are about ±20 points.
+  - **Mixed commits in `p7-qwen3`.** 29 runs on `58c7f27`, the S08 re-run on `03a845a`. Between them only the monitor settle, the harness and the tables changed.
+  - **The OpenAI ablations are uninformative at this difficulty.** A harder scenario set, or noisier evidence, would be needed to measure what RAG and self-correction add for a strong model.
