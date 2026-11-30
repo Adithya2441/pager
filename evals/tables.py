@@ -304,10 +304,10 @@ def build(conditions=CONDITIONS, results: Path = RESULTS) -> str:
         for c in present:
             rs = [r for r in c.rows if r["scenario"] == s]
             sc = scored(rs)
-            cells.append(
-                f"{sum(bool(r.get('resolved')) for r in sc)}/{len(rs)}, "
-                f"{sum(bool(r.get('root_cause_correct')) for r in sc)}/{len(rs)}"
-                if rs
+            cells.append(  # over scored runs, like the headline: a harness error is not an agent miss
+                f"{sum(bool(r.get('resolved')) for r in sc)}/{len(sc)}, "
+                f"{sum(bool(r.get('root_cause_correct')) for r in sc)}/{len(sc)}"
+                if sc
                 else "-"
             )
         out.append(f"| {s} | " + " | ".join(cells) + " |")

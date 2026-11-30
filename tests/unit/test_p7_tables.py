@@ -174,3 +174,10 @@ def test_ablation_groups_of_five_get_an_interval(tmp_path):
     _write(tmp_path, "rag-off", off)
     md = tables.build((BASE, RAG_OFF), results=tmp_path)
     assert "| Resolved (agent verdict) | -20% [" in md and "] (n=5 vs 6) |" in md
+
+
+def test_per_scenario_counts_scored_runs_like_the_headline(tmp_path):
+    rows = [_row("S08"), {"scenario": "S08", "seed": 2, "status": "harness_error"}, _row("S08", 2, rc=False)]
+    _write(tmp_path, "base", rows)
+    md = tables.build([BASE], tmp_path)
+    assert "| S08 | 2/2, 1/2 |" in md  # the re-run replaces the harness error; it is not a third miss
