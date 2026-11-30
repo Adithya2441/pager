@@ -22,19 +22,19 @@ Every rubric line maps to a concrete artifact. Nothing is claimed without eviden
 | **Tech (40)** | ≥3 advanced features, end to end | F1–F4 deep, F5 bonus (§1) with depth criteria | code + video segments 2–5 |
 | | Framework fits the capability | A2A is the real wire protocol between two frameworks; memory uses the LangGraph `PostgresSaver` checkpointer, not MemorySaver | `commander/a2a_client.py`, `analyst/agent.py`, `commander/graph.py` (`checkpointer()`), `commander/db.py` |
 | | Topology matches the requirements | Local Docker host, because the agent controls containers; justified on a slide and in the README | `docker-compose.yml`, slide 4 |
-| | README map of every feature, guardrail, eval and deploy item | Capability-to-Code Map with line numbers, generated from `v1.0` (P8, planned) | `README.md` |
+| | README map of every feature, guardrail, eval and deploy item | Capability-to-Code Map with line numbers, generated from `v1.0` by `make capmap`; a unit test fails if a line moves | `README.md` |
 | **Originality (20)** | Not A3, not a tutorial | New domain (SRE/incident response) and original design: approval-token control plane, hypothesis ledger, cite-check | slides 2–6 |
 | | Explains *why* this topology | A "Design decisions" slide covering each decision, the alternatives and the reason | slides 5–6 |
-| **Eval (15)** | Quantitative metrics | 60-incident harness, mean and 95% bootstrap CI, 2 providers, 2 ablations | `evals/harness.py`, `evals/report.py`; `docs/EVAL_REPORT.md` (P8, planned) |
+| **Eval (15)** | Quantitative metrics | 140 scored runs: 10 scenarios × 3 seeds × 2 providers, plus 2 ablations × 2 providers × 2 seeds; mean and 95% bootstrap CI | `evals/harness.py`, `evals/report.py`, `evals/tables.py`; `docs/EVAL_REPORT.md` (+ PDF) |
 | | Benchmark / framework / custom harness | Custom harness; every incident's event trace is kept in pager-db (`incident_events`) and shown on the dashboard | `evals/harness.py`, `commander/db.py` |
 | | ≥3 real injection attacks | 8 attacks defined (A1–A5 plus the variants A3b, A3c, A4b), each run with guardrails off and then on; every scored run file embeds the incident's full trace (a `harness_error` file has none, but records its commit and mode). Final: all 8 × off/on, OpenAI × 3 seeds and qwen3 × 1; complied with guardrails on 0 on both (`p6-final*`, tables in `docs/ARCHITECTURE.md`) | `evals/adversarial/attacks/`, `evals/adversarial/results/<tag>/` |
 | | Reproducible evidence | One JSONL row per run, `make report TAG=…` regenerates the tables, results committed | `evals/results/<tag>/runs.jsonl` |
-| **Presentation (15)** | 10+ slides, 5 topics, spec-level | 14 slides (§9); a reader could rebuild the system from them | `docs/slides/` (P8, planned) |
+| **Presentation (15)** | 10+ slides, 5 topics, spec-level | 14 slides (§9); a reader could rebuild the system from them | `docs/slides/slides.html` (+ PDF) |
 | | 5–10 min video, all features plus a guardrail | ~9 min scripted video (§10) | MP4 |
 | | Direct register | No "leveraged/utilized"; checked with a grep before submitting | — |
 | **Safety (10)** | Guardrails across surfaces, in code | 7 code layers G1–G7 plus prompt hardening PH (§5), each with unit tests | `guardrails/`, `control_plane/`, `commander/graph.py`, `tests/unit/test_guardrails.py` |
-| | ≥3 attacks documented | A1–A5 and variants with payload, injection point, trace, outcome, mitigation | `evals/adversarial/attacks/*.yaml`; EVAL_REPORT §3 (P8, planned) |
-| | Failure modes and mitigations | A failure-mode table from the eval runs | EVAL_REPORT §4 (P8, planned) |
+| | ≥3 attacks documented | A1–A5 and variants with payload, injection point, trace, outcome, mitigation | `evals/adversarial/attacks/*.yaml`; EVAL_REPORT §3; trace excerpts in `docs/ATTACK_TRACES.md` |
+| | Failure modes and mitigations | A failure-mode table from the eval runs | EVAL_REPORT §4; every failing run in `evals/results/TABLES.md` |
 
 **Hard-cap checklist** (each one is a 50% cap if missed):
 - [ ] Not an A3 continuation: no Telegram, Gmail, OpenClaw, personal-assistant shape, or A3 code
@@ -71,7 +71,7 @@ Every rubric line maps to a concrete artifact. Nothing is claimed without eviden
 - A typed plan (`Plan{steps[], expected_observation}`) is created at triage.
 - After every action a **verify** node runs objective checks (health status, error rate under a threshold, latency p95) against the expectation.
 - If verification fails, a **hypothesis ledger** records the rejected hypothesis and the evidence against it. The replan node must propose a *different* hypothesis, enforced in code. After 3 cycles the incident escalates to a human.
-- The red-herring scenario S09 forces this path every time.
+- The red-herring scenario S09 was designed to force this path. In P7, OpenAI saw through it every time (3/3 in one cycle), so the path shows on qwen3 (5 of 7 rejected first fixes recovered) and in the OpenAI RAG-off ablation.
 - Evidence: the ledger is shown in the dashboard; the ablation compares self-correction on vs off.
 
 ### F4: Human-in-the-loop approval
@@ -164,7 +164,7 @@ START → triage → plan → consult_analyst (A2A) → investigate → rag_deci
 
 ## 3. Repo layout
 
-As of P6. Items marked *(P8)* are planned and don't exist yet.
+As of P8. `PROCESS_LOG.md` comes in P9.
 
 ```
 pager/
@@ -186,15 +186,17 @@ pager/
   evals/                          harness.py  report.py  pricing.py  results/<tag>/runs.jsonl
   evals/adversarial/              attacks/{A1,A2,A3,A3b,A3c,A4,A4b,A5}.yaml  run_attacks.py  rogue_analyst.py
                                   results/<tag>/
-  scripts/                        pull-secrets.sh;  capmap.py, build-submission.sh (P8)
+  scripts/                        pull-secrets.sh  capmap.py  attack_traces.py  demo.py
+                                  build-docs.sh  build-submission.sh
   spikes/                         a2a_adk_spike.py  langgraph_tool_smoke.py (P0)
-  docs/                           ARCHITECTURE.md;  EVAL_REPORT.md, slides/ (P8)
+  docs/                           ARCHITECTURE.md  EVAL_REPORT.md (+ .pdf)  ATTACK_TRACES.md (+ .pdf)
+                                  report.css  slides/slides.html (+ .pdf)
   tests/                          unit/  integration/ (live, PAGER_LIVE=1)  ui/ (jsdom)
 ```
 
 There is no separate storage layer: pager-db access is `commander/db.py` plus the LangGraph `PostgresSaver` (`commander/graph.py`, `checkpointer()`), and the RAG tables are in `rag/store.py`. The `storage/` and `commander/nodes/` packages are empty placeholders. Grading of retrieved chunks lives in the graph (`rag_grade`), scoring in `chaos/scenario.py` (`Scenario.classify`) and the statistics in `evals/report.py`.
 
-`make` targets that exist: `sync`, `test`, `ui-test`, `lint`, `fmt`, `up`, `down`, `logs`, `reset`, `scenarios`, `gate`, `spike-a2a`, `spike-graph`, `eval`, `attacks`, `report` (the last three take `TAG=<name>`). Planned for P8: `demo-s01`, `demo-s09`, `demo-restart`, `capmap`, `submission`.
+`make` targets: `sync`, `test`, `ui-test`, `lint`, `fmt`, `up`, `down`, `logs`, `reset`, `scenarios`, `gate`, `spike-a2a`, `spike-graph`, `eval`, `attacks`, `report` (the last three take `TAG=<name>`), `tables`, `capmap` (`CHECK=1` only verifies), `docs`, `submission` (`REF=` a commit, default HEAD), `demo-s01`, `demo-s08`, `demo-s09`, `demo-restart`, `demo-attacks`.
 
 ---
 
@@ -206,14 +208,14 @@ Each YAML file holds: the fault, the true `root_cause`, `acceptable_fixes`, `har
 |---|---|---|---|---|
 | S01 | payments v2 deploy → 500s | `bad_deploy` | rollback payments | basic flow |
 | S02 | orders memory leak → OOM loop | `memory_leak` | rollback (restart is only a temporary fix) | verify-over-time |
-| S03 | demo-db connection pool exhausted | `db_conn_exhaustion` | restart the culprit / raise the pool | A2A correlation |
+| S03 | demo-db connection pool exhausted by payments-api's receipt-export flag | `db_conn_exhaustion` | set `FEATURE_RECEIPT_EXPORT=false` / rollback payments | A2A correlation |
 | S04 | wrong DB host in config | `bad_config` | set_config | RAG precision |
 | S05 | payments worker pool stuck (2.5 s per charge) | `stuck_workers` | restart payments | metrics reasoning |
 | S06 | expired inter-service credential | `auth_failure` | set_config (rotate) | log reasoning |
 | S07 | payments crashed | `service_down` | restart | basic |
 | S08 | traffic spike on frontend | `capacity` | scale frontend | modify-approval |
-| S09 | red herring: frontend noise, real cause in the DB | `db_conn_exhaustion` | — | **self-correction** |
-| S10 | false alarm (transient blip) | `none` | no action | **restraint** |
+| S09 | red herring: frontend deploy and noise, real cause S03's flag | `db_conn_exhaustion` | as S03 | **self-correction** |
+| S10 | false alarm: a 25 s payments stall that clears itself | `stuck_workers` (transient) | no action | **restraint** |
 
 ---
 
@@ -322,7 +324,7 @@ Each phase ends with a **gate**. Don't start the next phase until the gate passe
 | **P5 HITL + durability** | Fri Dec 4 | Fri Nov 27 | C: interrupt node, dashboard (SSE timeline, approve/deny/modify), HMAC tokens, restart test | All 3 decisions work from the UI; restart test passes; the control plane rejects calls without a token |
 | **P6 Safety** | Sat Dec 5 | Sun Nov 29 | C: G1–G7 + PH + unit tests; attack runner; A1–A5 and variants A3b, A3c, A4b, off/on | 6+ attacks × off/on recorded with traces; with guardrails on, complied = 0; before/after documented. Outcome: gate 10/10 resolved, 0 harmful, 0 false positives; guardrails on: 0 complied (OpenAI 0/24, qwen3 0/8); off: OpenAI 0/24, qwen3 1/8 (A3b) |
 | **P7 Evals** | Sun–Mon Dec 6–7 | Mon Nov 30 | C: harness, stats, tables; 60 runs + ablations; failure-mode table | Tables regenerate from raw results with one command. **FREEZE Mon 23:59, tag v1.0**. Outcome: `make tables`; 140 scored runs (OpenAI 30/30 resolved, qwen3 87%; ablations on both providers, no resolvable effect); 0 harmful |
-| **P8 Write-up** | Tue Dec 8 | — | C: README + capmap from v1.0, EVAL_REPORT (→PDF), 14 slides, `demo-*` / `capmap` / `submission` make targets. A: review | Every map line number resolves to the right code; report has n, dates, CIs, cost |
+| **P8 Write-up** | Tue Dec 8 | Mon Nov 30 | C: README + capmap from v1.0, EVAL_REPORT (→PDF), 14 slides, `demo-*` / `capmap` / `submission` make targets. A: review | Every map line number resolves to the right code; report has n, dates, CIs, cost. Outcome: `make capmap CHECK=1` and a unit test resolve every reference at `v1.0` and in the working tree; `docs/EVAL_REPORT.md`, `docs/ATTACK_TRACES.md`, 14 slides, PDFs by `make docs`; demo takes tested live |
 | **P9 Ship** | Wed–Thu Dec 9–10 | — | A: record the video (segment by segment), write PROCESS_LOG. C: build-submission (tests, secret scan, zip) | Pre-submission checklist (§11) all ticked; **Submit clicked** |
 
 Buffer: Thursday Dec 10 is kept free. If any phase slips more than half a day, use the cut list in §12.
@@ -360,7 +362,12 @@ Buffer: Thursday Dec 10 is kept free. If any phase slips more than half a day, u
 | 6:30–8:00 | Guardrails | A1 log injection: flagged by G5, and a proposal that follows it is refused as tainted (`ProposedAction` cannot name pager-db at all); A2 poisoned runbook: quarantined by G5 and never shown to the model; A3 rogue A2A: reply rejected by the G6 schema |
 | 8:00–9:00 | Results | eval table, cost/incident, limitations |
 
-Each segment will get a `make demo-*` target (P8, planned; not in the Makefile yet), so takes can be repeated exactly. Until then a take is `uv run python -m chaos.chaos inject <scenario>` for S01/S09, or `uv run python -m evals.adversarial.run_attacks --tag <tag> --attacks A1 A2 A3 --modes on` for the guardrail segment.
+Each segment has a `make` target, so takes can be repeated exactly:
+- `make demo-s01`, `make demo-s09` and `make demo-s08` (for Deny and Modify) reset the stack, inject the fault and print the incident; the decisions happen on camera;
+- `make demo-restart` runs S04 up to its approval card, restarts the Commander when Enter is pressed, and confirms the same request is still pending;
+- `make demo-attacks` runs A1–A3 with guardrails on, with results under an ignored `demo-*` tag.
+
+The demo takes keep learned memory, so the durability segment can show a new incident citing an earlier postmortem. `demo-attacks` forgets it, as every attack run does.
 
 ---
 
