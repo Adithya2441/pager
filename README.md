@@ -2,7 +2,7 @@
 
 Autonomous incident-response system for a demo microservice stack. A Commander agent (LangGraph) and an Analyst agent (Google ADK) coordinate over the A2A protocol. They diagnose injected faults using agentic RAG over runbooks, verify and self-correct their fixes, and require human approval from a web dashboard before any risky action.
 
-> CSCI-599 Agentic AI capstone (Fall 2026). Design and plan: `PLAN.md`. How each part works: `docs/ARCHITECTURE.md`. Results: [`docs/EVAL_REPORT.md`](docs/EVAL_REPORT.md) (PDF alongside). Slides: `docs/slides/slides.pdf`. Daily notes: `DEVLOG.md`. Where each feature is in the code: [Capability-to-Code Map](#capability-to-code-map).
+> CSCI-599 Agentic AI capstone (Fall 2026). Design and plan: `PLAN.md`. How each part works: `docs/ARCHITECTURE.md`. Results: [`docs/EVAL_REPORT.md`](docs/EVAL_REPORT.md) (PDF alongside). Slides: `docs/slides/slides.pdf`. Daily notes: `DEVLOG.md`. Process log: [`PROCESS_LOG.md`](PROCESS_LOG.md). Where each feature is in the code: [Capability-to-Code Map](#capability-to-code-map).
 
 ## What Pager is
 
