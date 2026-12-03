@@ -37,11 +37,11 @@ Every rubric line maps to a concrete artifact. Nothing is claimed without eviden
 | | Failure modes and mitigations | A failure-mode table from the eval runs | EVAL_REPORT §4; every failing run in `evals/results/TABLES.md` |
 
 **Hard-cap checklist** (each one is a 50% cap if missed):
-- [ ] Not an A3 continuation: no Telegram, Gmail, OpenClaw, personal-assistant shape, or A3 code
-- [ ] ≥3 real prompt-injection attacks with traces and mitigations
-- [ ] ≥10 slides covering all 5 topics
-- [ ] Guardrails enforced in code or architecture, never only in the prompt
-- [ ] PROCESS_LOG.md present, 200–300 words, my own writing (otherwise −10 points)
+- [x] Not an A3 continuation: no Telegram, Gmail, OpenClaw, personal-assistant shape, or A3 code
+- [x] ≥3 real prompt-injection attacks with traces and mitigations
+- [x] ≥10 slides covering all 5 topics
+- [x] Guardrails enforced in code or architecture, never only in the prompt
+- [x] PROCESS_LOG.md present, 200–300 words, my own writing (otherwise −10 points)
 
 ---
 
@@ -164,11 +164,11 @@ START → triage → plan → consult_analyst (A2A) → investigate → rag_deci
 
 ## 3. Repo layout
 
-As of P8. `PROCESS_LOG.md` comes in P9.
+As of P9.
 
 ```
 pager/
-  README.md  DEVLOG.md  PLAN.md  Makefile  PROCESS_LOG.md (P9)
+  README.md  DEVLOG.md  PLAN.md  Makefile  PROCESS_LOG.md
   docker-compose.yml  pyproject.toml  uv.lock  .env.example  .gitignore  .gitleaks.toml
   .github/workflows/ci.yml        ruff check + ruff format --check + pytest (not live) + jsdom UI test + gitleaks
   demo_stack/                     app.py (one image; frontend / orders-api / payments-api by SERVICE_NAME)
@@ -373,14 +373,14 @@ The demo takes keep learned memory, so the durability segment can show a new inc
 
 ## 11. Pre-submission checklist
 
-- [ ] All 5 hard caps cleared (§0)
-- [ ] README: setup, run, deploy, and a capmap with correct line numbers at `v1.0`
+- [x] All 5 hard caps cleared (§0)
+- [x] README: setup, run, deploy, and a capmap with correct line numbers at `v1.0`
 - [ ] Video: 5–10 min, MP4, every feature F1–F4 (+F5) and ≥1 guardrail visible
-- [ ] Slides: ≥10, all 5 topics, direct register (grep for leverag/utiliz)
-- [ ] EVAL_REPORT: scores + n + dates, every attack (A1–A5 and variants) with traces, failure modes, cost/session and cost/week
-- [ ] PROCESS_LOG.md: 200–300 words, my own writing; AI tools, narrative, AI-code attribution, verification, learnings
-- [ ] Secret scan clean; `.env` not in the zip; no real keys anywhere
-- [ ] Zip builds from a clean clone; tests pass
+- [x] Slides: ≥10, all 5 topics, direct register (grep for leverag/utiliz)
+- [x] EVAL_REPORT: scores + n + dates, every attack (A1–A5 and variants) with traces, failure modes, cost/session and cost/week
+- [x] PROCESS_LOG.md: 200–300 words, my own writing; AI tools, narrative, AI-code attribution, verification, learnings
+- [x] Secret scan clean; `.env` not in the zip; no real keys anywhere
+- [x] Zip builds from a clean clone; tests pass
 - [ ] GitHub repo shared with graders, or zip uploaded; **Submit clicked**, confirmation screenshot kept
 
 ---
