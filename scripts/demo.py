@@ -54,6 +54,16 @@ def pending(iid: str, timeout_s: float = 600) -> dict:
     raise TimeoutError("no approval requested")
 
 
+def action_text(a: dict) -> str:
+    """The action as the dashboard writes it: "set_config orders-api  DB_HOST=demo-db"."""
+    s = f"{a.get('action')} {a.get('service') or ''}"
+    if a.get("key"):
+        s += f"  {a['key']}={a.get('value')}"
+    if a.get("replicas") is not None:
+        s += f"  → {a['replicas']} replicas"
+    return s
+
+
 def wait_commander(timeout_s: float = 90) -> None:
     deadline = time.time() + timeout_s
     while time.time() < deadline:
@@ -69,7 +79,7 @@ def wait_commander(timeout_s: float = 90) -> None:
 def restart(pause: bool) -> str:
     iid = start(RESTART_SCENARIO)
     before = pending(iid)
-    print(f"approval pending: {before['approval_id']} ({before['card']['action']})")
+    print(f"approval pending: {before['approval_id']} ({action_text(before['card']['action'])})")
     if pause:
         input("press Enter to restart the Commander container ")
     subprocess.run(["docker", "compose", "restart", "commander"], check=True, capture_output=True)

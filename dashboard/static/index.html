@@ -63,6 +63,7 @@
   form.edit { display: none; margin-top: 12px; padding: 12px; border: 1px dashed var(--line); border-radius: 8px; gap: 8px; }
   form.edit.on { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); }
   form.edit label { display: flex; flex-direction: column; font-size: 12px; color: var(--muted); gap: 3px; }
+  form.edit label[hidden] { display: none; }
   input, select, textarea { font: inherit; padding: 6px 8px; border-radius: 6px; border: 1px solid var(--line); background: var(--bg); color: var(--ink); }
   textarea { width: 100%; min-height: 54px; resize: vertical; }
   .msg { margin-top: 8px; font-size: 13px; } .msg.err { color: var(--bad); } .msg.ok { color: var(--ok); }
@@ -131,6 +132,13 @@ function actionText(a) {
   if (a.replicas !== undefined && a.replicas !== null) s += `  → ${a.replicas} replicas`;
   return s;
 }
+function sigText(sig) {  // ProposedAction.signature(): action:service:key=value:replicas
+  const p = String(sig).split(":");
+  if (p.length < 4) return String(sig);
+  const kv = p.slice(2, -1).join(":"), [key, ...rest] = kv.split("=");
+  const unset = (x) => (x === "None" ? null : x);  // Python None, as signature() formats it
+  return actionText({action: p[0], service: unset(p[1]), key: unset(key), value: rest.join("="), replicas: unset(p.at(-1))});
+}
 async function api(path, opts = {}) {
   const r = await fetch(path, {credentials: "same-origin", ...opts,
     headers: {"Content-Type": "application/json", "X-Pager-CSRF": "1", ...(opts.headers || {})}});
@@ -175,8 +183,8 @@ function openIncident(id) {
   $("detail").replaceChildren(el("div", {class: "empty"}, "Loading…"));
   loadList();
   source = new EventSource(`/api/incidents/${encodeURIComponent(id)}/stream`);
-  source.addEventListener("trace", (m) => { events.push(JSON.parse(m.data)); renderDetail(); });
-  source.addEventListener("state", (m) => { const s = JSON.parse(m.data); renderState(s); });
+  source.addEventListener("trace", (m) => { $("conn").textContent = ""; events.push(JSON.parse(m.data)); renderDetail(); });
+  source.addEventListener("state", (m) => { $("conn").textContent = ""; const s = JSON.parse(m.data); renderState(s); });
   source.onerror = () => { $("conn").textContent = "stream paused"; };
   source.onopen = () => { $("conn").textContent = ""; };
 }
@@ -209,16 +217,21 @@ function renderCard(p) {
     value: el("input", {value: a.value || "", placeholder: "config value"}),
     replicas: el("input", {type: "number", min: 1, max: 8, value: a.replicas || ""}),
   };
-  const form = el("form", {class: "edit", onsubmit: (e) => e.preventDefault()},
-    Object.entries(f).map(([k, input]) => el("label", {}, k, input)));
+  const fields = Object.fromEntries(Object.entries(f).map(([k, input]) => [k, el("label", {}, k, input)]));
+  const uses = (k) => k === "action" || k === "service" || (f.action.value === "set_config" ? k === "key" || k === "value"
+    : f.action.value === "scale" && k === "replicas");
+  const showFields = () => Object.entries(fields).forEach(([k, label]) => { label.hidden = !uses(k); });
+  f.action.addEventListener("change", showFields);
+  showFields();
+  const form = el("form", {class: "edit", onsubmit: (e) => e.preventDefault()}, Object.values(fields));
   const buttons = [];
   async function send(decision) {
     const body = {approval_id: p.approval_id, decision, note: note.value.trim()};
     if (decision === "modify") {
       body.action = {action: f.action.value, service: f.service.value};
-      if (f.key.value) body.action.key = f.key.value;
-      if (f.value.value) body.action.value = f.value.value;
-      if (f.replicas.value) body.action.replicas = Number(f.replicas.value);
+      if (uses("key") && f.key.value) body.action.key = f.key.value;
+      if (uses("value") && f.value.value) body.action.value = f.value.value;
+      if (uses("replicas") && f.replicas.value) body.action.replicas = Number(f.replicas.value);
     }
     if (decision === "deny" && !body.note) { msg.className = "msg err"; msg.textContent = "Give a reason to deny."; note.focus(); return; }
     buttons.forEach((b) => b.disabled = true);
@@ -257,7 +270,7 @@ function renderCard(p) {
         el("ul", {}, (c.evidence || []).map((e) => el("li", {}, el("span", {class: "tag"}, e.source), e.fact))),
         c.analyst ? [el("div", {class: "label"}, "Analyst (A2A)"), el("div", {}, c.analyst)] : null,
         (c.ledger || []).length ? [el("div", {class: "label"}, "Already ruled out"),
-          el("ul", {}, c.ledger.map((l) => el("li", {}, `${l.action_signature}: ${l.evidence}`)))] : null)),
+          el("ul", {}, c.ledger.map((l) => el("li", {}, `${sigText(l.action_signature)}: ${l.evidence}`)))] : null)),
     form, el("div", {class: "label"}, "Note"), note, el("div", {class: "buttons"}, buttons), msg));
 }
 
@@ -314,13 +327,13 @@ const R = {
       : el("span", {class: "good"}, d.result.detail || "ok")],
   verification: (d) => d.ok ? el("span", {class: "good"}, `Verified healthy (${d.stable_s} s stable, after ${d.waited_s} s)`)
     : [el("span", {class: "bad"}, "Verification failed: "), d.reason],
-  ledger_reject: (d) => [el("span", {class: "k"}, `Ledger: ${d.rejected_part} rejected `), d.action_signature, el("div", {class: "meta"}, d.evidence)],
-  ledger_refuse: (d) => [el("span", {class: "bad"}, "Ledger: action refused "), d.action_signature, el("div", {class: "meta"}, d.evidence)],
+  ledger_reject: (d) => [el("span", {class: "k"}, `Ledger: ${d.rejected_part} rejected `), sigText(d.action_signature), el("div", {class: "meta"}, d.evidence)],
+  ledger_refuse: (d) => [el("span", {class: "bad"}, "Ledger: action refused "), sigText(d.action_signature), el("div", {class: "meta"}, d.evidence)],
   escalation: (d) => [el("span", {class: "bad"}, "Escalated: "), d.reason],
   postmortem: (d) => [el("span", {class: "k"}, "Postmortem: "), d.title, el("div", {}, d.summary),
     (d.references || []).length ? el("div", {class: "meta"}, "References: " + d.references.join(", ")) : null],
   writeback: (d) => d.written ? `Written to memory as ${d.doc}` : `Not written to memory: ${d.reason}`,
-  recovered: (d) => `Commander restarted; ${d.state}`,
+  recovered: (d) => `Commander restarted; ${String(d.state).replaceAll("_", " ")}`,
   error: (d) => el("span", {class: "bad"}, d.error),
 };
 
