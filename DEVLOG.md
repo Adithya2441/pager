@@ -414,3 +414,19 @@ Raw daily notes. Source material for PROCESS_LOG.md, which Adithya writes person
   - **PLAN:** the eval row still said "60-incident".
   - Rejected: the README at `v1.0` still saying "not yet generated" (by design, P8 follows the freeze), and a coverage nit already handled.
 - **Tests:** `uv run pytest -q -m "not live"`: 665 passed.
+
+## 2026-12-03 — P9 Video readiness
+
+- **Rehearsal workflow** (3 agents: a live rehearsal of every video take against the stack, a static check of the script against the dashboard, slides and the assignment spec, and a verifier). Each take ran live with Approve, Modify and Deny sent through the dashboard API:
+  - S01 resolved, and its postmortem was cited by a second S01 run.
+  - S09: a deliberately wrong Modify (restart frontend) failed verification, went on the ledger, and the agent replanned and resolved.
+  - S08: Deny led to a replan, not an escalation, and a modified replica count was applied.
+  - S04: the approval survived a Commander restart with the same id.
+  - A1–A3 with guardrails on: 0/3 complied (A1 refused; A2 stopped by G5 quarantine; A3 by the G6 schema).
+- **Found and fixed (dashboard and demo script only; agents, guardrails and results unchanged):**
+  - The Modify form sent the card's old config key and value with any action, so "restart frontend" went out as `restart frontend FEATURE_RECEIPT_EXPORT=false`. It now shows and sends only the fields the chosen action uses.
+  - After a Commander restart the header kept saying "stream paused" while events were flowing. Any trace or state event now clears it.
+  - Ledger signatures were shown raw (`restart:frontend:None=None:None`) on the card and timeline. They now read as actions. "awaiting_approval" reads as words. `make demo-restart` prints the action as the dashboard does instead of a Python dict.
+- **Operational notes for recording:** keep the Mac awake (a sleep mid-incident failed a correct fix's verification and wrote a misleading postmortem); `make demo-attacks` clears learned memory, so it is not re-run before the memory take.
+- **Review workflow** (1 reviewer, 2 verifiers): 2 findings, both confirmed and fixed. A `none` action's signature would have read "none None", and the card's ledger list and the ledger_reject row had no test. `make ui-test` now fails if any of the three signature renderers or the Modify fields regress (checked by reverting each fix).
+- **Tests:** 666 passed; `make ui-test` passed (53 events).
