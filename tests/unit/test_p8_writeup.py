@@ -176,6 +176,14 @@ def test_demo_restart_checks_the_same_approval_survives(monkeypatch):
     assert calls == [["docker", "compose", "restart", "commander"]]
 
 
+def test_demo_prints_actions_as_the_dashboard_does():
+    config = {"action": "set_config", "service": "orders-api", "key": "DB_HOST", "value": "demo-db"}
+    assert demo.action_text(config) == "set_config orders-api  DB_HOST=demo-db"
+    scale = {"action": "scale", "service": "frontend", "replicas": 3}
+    assert demo.action_text(scale) == "scale frontend  → 3 replicas"
+    assert demo.action_text({"action": "restart", "service": "frontend", "key": None}) == "restart frontend"
+
+
 def test_make_targets_and_scripts_exist():
     makefile = (REPO / "Makefile").read_text()
     for target in (

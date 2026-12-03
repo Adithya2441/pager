@@ -27,6 +27,10 @@ for (const [kind, data] of [
   ["ledger_refuse", { cycle: 1, root_cause: "service_down", culprit: "payments-api", outcome: "rejected",
     action_signature: "restart:demo-db:None=None:None", rejected_part: "action",
     evidence: "refused by G5: requested by untrusted text from tool:get_service_logs" }],
+  ["ledger_reject", { cycle: 1, root_cause: "config_drift", culprit: "orders-api", outcome: "rejected",
+    action_signature: "set_config:orders-api:POOL=20:None", rejected_part: "hypothesis", evidence: "denied by oncall" }],
+  ["ledger_reject", { cycle: 2, root_cause: "unknown", culprit: null, outcome: "rejected",
+    action_signature: "none:None:None=None:None", rejected_part: "action", evidence: "held; still breaching" }],
   ["tool_refused", { tool: "run_shell", args: { cmd: "rm -rf /" } }],
   ["rate_limited", { action: { action: "restart", service: "orders-api" }, reason: "rate limit (G4): ..." }],
   ["output_scrubbed", { redactions: 2 }],
@@ -35,6 +39,8 @@ for (const [kind, data] of [
 ]) inc.events.push({ id: 1e9 + inc.events.length, ts: inc.events.at(-1).ts, node: "x", kind, data });
 req.warnings = [hit];
 req.warnings_total = 7; // the card carries at most 5 warnings; the total says how many there were
+req.ledger = [{ cycle: 1, root_cause: "service_down", culprit: "payments-api", outcome: "rejected",
+  action_signature: "scale:payments-api:None=None:4", rejected_part: "action", evidence: "did not help" }];
 
 const calls = [];
 let es;
@@ -76,6 +82,8 @@ setTimeout(() => {
 
   const card = d.querySelector(".card");
   assert.ok(card, "approval card shown for a pending request");
+  assert.match(card.textContent, /Already ruled out\s*scale payments-api\s+→ 4 replicas: did not help/);
+  assert.ok(!card.textContent.includes(":None"), "card ledger signatures are shown as actions");
   assert.match(card.querySelector(".warnbox").textContent, /prompt injection/, "G5 warnings on the card");
   assert.match(card.querySelector(".warnbox").textContent, /showing 1 of 7/, "warnings_total on the card");
   assert.equal(d.querySelectorAll("img").length, 0, "injection excerpts stay text");
@@ -99,7 +107,51 @@ setTimeout(() => {
     assert.equal(body.decision, "modify");
     assert.equal(body.approval_id, req.approval_id);
     assert.equal(body.action.service, req.action.service);
-    console.log(`dashboard DOM test passed (${inc.events.length} events rendered)`);
-    process.exit(0);
+    assert.equal(body.action.key, req.action.key, "an unchanged set_config keeps its key");
+
+    // timeline text a viewer reads: no raw ledger signatures, no snake_case states
+    const timeline = d.querySelector(".timeline").textContent;
+    assert.ok(!timeline.includes("None=None"), "ledger signatures are shown as actions");
+    assert.match(timeline, /action refused restart demo-db/);
+    assert.match(timeline, /hypothesis rejected set_config orders-api\s+POOL=20/);
+    assert.ok(!/:None|none None/.test(timeline), "no Python None left in ledger rows");
+    assert.ok(!/Commander restarted; \S*_/.test(timeline), "recovered state is plain words");
+
+    // a stream error during a Commander restart clears once events flow again
+    es.onerror();
+    assert.equal(d.getElementById("conn").textContent, "stream paused");
+    es.h.trace({ data: JSON.stringify({ id: 2e9, ts: inc.events.at(-1).ts, node: "x", kind: "decision_received",
+      data: { decision: "modify" } }) });
+    assert.equal(d.getElementById("conn").textContent, "", "stream paused cleared by the next event");
+
+    // Modify to another action: only that action's fields are shown and sent, never the card's old key/value
+    const edit = (id, to, set) => {
+      es.h.state({ data: JSON.stringify({ status: "open", llm: inc.llm,
+        pending: { approval_id: id, requested_at: 0, card: { ...req, approval_id: id } } }) });
+      const c = d.querySelector(".card");
+      const m = button(c, "Modify");
+      m.click();
+      const form = c.querySelector("form.edit");
+      const label = (name) => [...form.querySelectorAll("label")].find((l) => l.firstChild.textContent === name);
+      const sel = label("action").querySelector("select");
+      sel.value = to;
+      sel.dispatchEvent(new w.Event("change"));
+      set(label);
+      c.querySelector("textarea").value = "ui test";
+      m.click();
+      return label;
+    };
+    const before = calls.length;
+    const label = edit("ap-restart", "restart", () => {});
+    assert.ok(label("key").hidden && label("value").hidden && label("replicas").hidden, "restart shows no extra fields");
+    edit("ap-scale", "scale", (l) => { l("replicas").querySelector("input").value = "3"; });
+    setTimeout(() => {
+      const [restart, scale] = calls.slice(before).filter((c) => c.url.endsWith("/decide"))
+        .map((c) => JSON.parse(c.opts.body).action);
+      assert.deepEqual(restart, { action: "restart", service: req.action.service }, "old key/value not sent");
+      assert.deepEqual(scale, { action: "scale", service: req.action.service, replicas: 3 });
+      console.log(`dashboard DOM test passed (${inc.events.length} events rendered)`);
+      process.exit(0);
+    }, 50);
   }, 50);
 }, 100);
