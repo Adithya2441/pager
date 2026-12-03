@@ -1,5 +1,5 @@
 .PHONY: sync test lint fmt up down logs reset gate scenarios spike-a2a spike-graph ui-test eval attacks report tables \
-        capmap docs submission demo-s01 demo-s08 demo-s09 demo-restart demo-attacks
+        capmap docs submission demo-s01 demo-s08 demo-s09 demo-restart demo-attacks forget-learned
 sync:        ; uv sync
 test:        ; uv run pytest -q -m "not live"
 ui-test:     ; cd tests/ui && npm ci --silent --no-audit --no-fund && node dashboard_dom.test.js
@@ -29,3 +29,5 @@ demo-s08:    ; uv run python -m scripts.demo scenario S08
 demo-s09:    ; uv run python -m scripts.demo scenario S09
 demo-restart: ; uv run python -m scripts.demo restart
 demo-attacks: ; uv run python -m evals.adversarial.run_attacks --tag demo-$$(date +%Y%m%d-%H%M%S) --attacks A1 A2 A3 --modes on
+# common.llm loads .env (PAGER_DB_DSN) before commander.db reads it; a bare `python -m rag.ingest` on the host cannot
+forget-learned: ; uv run python -c "import common.llm; from rag import ingest; raise SystemExit(ingest.main(['--reset-learned']))"

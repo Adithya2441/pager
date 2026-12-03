@@ -66,6 +66,7 @@ Tests and evaluations:
 | `make demo-s01`, `demo-s08`, `demo-s09` | yes | Video takes: reset, inject the scenario, print the incident; approve, deny or modify on the dashboard |
 | `make demo-restart` | yes | S04 up to its approval card, restart the Commander, confirm the same approval is still pending |
 | `make demo-attacks` | yes | A1–A3 with guardrails on (results under an ignored `demo-*` tag) |
+| `make forget-learned` | yes | Forget the postmortems Pager wrote back (learned memory); the repo corpus is re-synced and kept |
 | `make capmap` | no | Regenerates the map below from the `v1.0` tag; `make capmap CHECK=1` only verifies it |
 | `make docs` | no | `docs/ATTACK_TRACES.md`, then the report, traces and slides as PDFs (pandoc and Chrome; set `CHROME` if Chrome is elsewhere) |
 | `make submission` | no | Zip from a clean clone of `HEAD` (or `REF=<commit>`) after lint, unit tests and a secret scan, in `submission/` |

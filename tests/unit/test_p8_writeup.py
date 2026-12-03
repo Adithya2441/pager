@@ -195,6 +195,7 @@ def test_make_targets_and_scripts_exist():
         "demo-s09",
         "demo-restart",
         "demo-attacks",
+        "forget-learned",
     ):
         assert re.search(rf"^{target}:", makefile, re.M), target
     for script in ("build-submission.sh", "build-docs.sh"):
