@@ -5,7 +5,7 @@ chunk. Sync is idempotent: unchanged sections are skipped, edited ones re-embedd
 removed. Learned postmortems (written back by the Commander) are never touched by a sync.
 
   uv run python -m rag.ingest                  # sync the repo corpus
-  uv run python -m rag.ingest --reset-learned  # also forget postmortems written back by Pager
+  make forget-learned  # also forget postmortems written back by Pager (loads .env on the host)
 """
 
 from __future__ import annotations
