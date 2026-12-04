@@ -43,6 +43,7 @@
   .headline h3 { margin: 0; font-size: 18px; }
   .meta { color: var(--muted); font-size: 13px; }
   .card { border: 2px solid var(--warn); border-radius: 12px; padding: 16px; background: var(--panel); }
+  .card, .ev { scroll-margin-top: 64px; } /* clear the sticky header when scrolled into view */
   .card h3 { margin: 0 0 4px; font-size: 16px; color: var(--warn); }
   .action { font: 600 17px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; margin: 8px 0; word-break: break-word; }
   .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px 20px; }
@@ -254,7 +255,9 @@ function renderCard(p) {
   }
   const approveB = el("button", {class: "b primary", onclick: () => send("approve")}, "Approve");
   const modifyB = el("button", {class: "b", onclick: () => {
-    if (!form.classList.contains("on")) { form.classList.add("on"); modifyB.textContent = "Approve modified action"; }
+    if (!form.classList.contains("on")) {
+      form.classList.add("on"); modifyB.textContent = "Approve modified action"; approveB.textContent = "Approve as proposed";
+    }
     else send("modify");
   }}, "Modify…");
   const denyB = el("button", {class: "b danger", onclick: () => send("deny")}, "Deny");
