@@ -59,7 +59,7 @@ const dom = new JSDOM(html, {
     w.EventSource = class {
       constructor(u) { this.u = u; this.h = {}; es = this; }
       addEventListener(k, f) { this.h[k] = f; }
-      close() {}
+      close() { this.closed = true; }
     };
   },
 });
@@ -79,6 +79,12 @@ setTimeout(() => {
   assert.equal(d.querySelectorAll(".timeline img").length, 0, "trace markup is not parsed as HTML");
   assert.equal(w.PWNED, undefined, "no script from the trace ran");
   assert.ok([...d.querySelectorAll(".timeline pre")].some((n) => n.textContent === XSS), "tool result shown as text");
+  assert.ok(d.querySelectorAll(".timeline blockquote").length > 0, "hypothesis citations shown as quotes");
+  assert.ok(!d.querySelector(".timeline").textContent.includes("[object"), "no element printed as text");
+
+  // a reconnect replays the trace from the start: each event is still one row
+  for (const e of inc.events) es.h.trace({ data: JSON.stringify(e) });
+  assert.equal(d.querySelectorAll(".ev").length, inc.events.length, "replayed events are not shown twice");
 
   const card = d.querySelector(".card");
   assert.ok(card, "approval card shown for a pending request");
@@ -150,6 +156,11 @@ setTimeout(() => {
         .map((c) => JSON.parse(c.opts.body).action);
       assert.deepEqual(restart, { action: "restart", service: req.action.service }, "old key/value not sent");
       assert.deepEqual(scale, { action: "scale", service: req.action.service, replicas: 3 });
+
+      // once the incident closes the page closes the stream, so the browser does not reconnect and replay it
+      assert.ok(!es.closed);
+      es.h.state({ data: JSON.stringify({ status: "resolved", llm: inc.llm, pending: null }) });
+      assert.ok(es.closed, "stream closed when the incident closes");
       console.log(`dashboard DOM test passed (${inc.events.length} events rendered)`);
       process.exit(0);
     }, 50);

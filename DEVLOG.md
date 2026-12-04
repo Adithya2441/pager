@@ -432,3 +432,10 @@ Raw daily notes. Source material for PROCESS_LOG.md, which Adithya writes person
 - **Tests:** 666 passed; `make ui-test` passed (53 events).
 - **`make forget-learned`:** `python -m rag.ingest --reset-learned`, as the module's usage line documented it, timed out on the host: `commander.db` reads `PAGER_DB_DSN` at import, before anything loads `.env`. The target imports `common.llm` (which loads `.env`) first. Learned memory was cleared with it before recording (6 sections; the 72 corpus sections kept).
 - **`PROCESS_LOG.md`** added (294 words, five sections); linked from the README. `PLAN.md` §0 hard caps and §11 checklist ticked, except the video and the submission itself.
+
+## 2026-12-04 — P9 Video review: two dashboard timeline bugs
+
+The first cut of the demo video showed two dashboard bugs. Both are fixed in `dashboard/static/index.html`; agents, guardrails and results are unchanged.
+- Hypothesis rows showed `[object HTMLQuoteElement]` instead of their runbook quotes. `el()` flattened its children one level, and the hypothesis renderer nests the citation list one level deeper. It now flattens fully. The approval card was not affected.
+- A closed incident's timeline appeared twice a few seconds after opening it. The server ends the stream when an incident closes, the browser's EventSource reconnects, and the new stream replays the trace from the start. The page now closes the stream when the incident closes, and keeps each event once by id, which also covers a reconnect while an incident is open.
+- `make ui-test` checks all three; each assertion fails with its fix reverted. Tests: 666 passed; `make ui-test` passed (53 events).

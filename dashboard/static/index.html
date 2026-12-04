@@ -117,7 +117,7 @@ function el(tag, attrs, ...kids) {
     else if (k.startsWith("on")) n.addEventListener(k.slice(2), v);
     else if (v !== undefined && v !== null && v !== false) n.setAttribute(k, v === true ? "" : v);
   }
-  for (const kid of kids.flat()) {
+  for (const kid of kids.flat(Infinity)) {
     if (kid === null || kid === undefined || kid === false) continue;
     n.append(kid instanceof Node ? kid : document.createTextNode(String(kid)));
   }
@@ -182,9 +182,21 @@ function openIncident(id) {
   $("approval").replaceChildren();
   $("detail").replaceChildren(el("div", {class: "empty"}, "Loading…"));
   loadList();
-  source = new EventSource(`/api/incidents/${encodeURIComponent(id)}/stream`);
-  source.addEventListener("trace", (m) => { $("conn").textContent = ""; events.push(JSON.parse(m.data)); renderDetail(); });
-  source.addEventListener("state", (m) => { $("conn").textContent = ""; const s = JSON.parse(m.data); renderState(s); });
+  // A reconnect replays the trace from the start, so rows are kept once by event id; a closed
+  // incident's stream is closed here, or the browser would reconnect and replay it
+  const es = source = new EventSource(`/api/incidents/${encodeURIComponent(id)}/stream`), seen = new Set();
+  es.addEventListener("trace", (m) => {
+    $("conn").textContent = "";
+    const e = JSON.parse(m.data);
+    if (seen.has(e.id)) return;
+    seen.add(e.id); events.push(e); renderDetail();
+  });
+  es.addEventListener("state", (m) => {
+    $("conn").textContent = "";
+    const s = JSON.parse(m.data);
+    if (s.status !== "open") es.close();
+    renderState(s);
+  });
   source.onerror = () => { $("conn").textContent = "stream paused"; };
   source.onopen = () => { $("conn").textContent = ""; };
 }
