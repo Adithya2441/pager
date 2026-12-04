@@ -102,6 +102,7 @@ setTimeout(() => {
   const modify = button(card, "Modify");
   modify.click();
   assert.ok(card.querySelector("form.edit").classList.contains("on"), "modify opens the edit form");
+  assert.ok(button(card, "Approve as proposed"), "with the edit form open, plain Approve says it ignores the edit");
   card.querySelector("textarea").value = "ui test";
   modify.click();
   setTimeout(() => {
