@@ -20,6 +20,22 @@ Chaos scenarios (`chaos/scenarios/S01–S10.yaml`) break a small company of serv
 
 The demo company (`demo_stack/`: frontend, orders-api, payments-api, demo-db, loadgen) runs on its own network; the agents reach it only through the control plane. Diagram and design decisions: `PLAN.md` §2.
 
+## Deployment path
+
+Pager runs as one docker-compose stack on a single host (here, a laptop). It takes the assignment's alternative-topology option (§4, "Alternative deployment topologies") rather than one of the four named paths, for two reasons:
+- The named paths are built around OpenClaw, Hermes or NemoClaw/OpenShell. Pager's agents are LangGraph and Google ADK, talking over A2A.
+- The agent's job is to restart, roll back, scale and reconfigure containers, so the system needs a Docker control plane. Cloud Run can't host one, and giving the agent a cloud admin API instead would hand it far more power than its four typed, approved actions.
+
+The option has three conditions:
+
+| Condition | Where it is met |
+|---|---|
+| Technically justified | The two reasons above; slide 4 ("Deployment topology: one Docker host", including "Why not Cloud Run?") and slide 5 ("where the power lives") |
+| Documented in the presentation and README | Slides 4–6; this section; [Architecture at a glance](#architecture-at-a-glance); map rows D1–D5 |
+| Supported by the demo video and source code | The video runs the whole stack live, including a Commander restart with a pending approval (about 6:20); `docker-compose.yml`, `control_plane/` |
+
+State is durable, not in-process: LangGraph checkpoints, incidents, traces and long-term memory live in Postgres (pager-db) on the named volume `pager-db-data`, so a pending approval survives a Commander restart (map row F5). The same stack would run on one cloud VM; `docs/EVAL_REPORT.md` §2.6 estimates its cost. That deployment was not built or measured.
+
 ## Quick start
 
 Prerequisites:
