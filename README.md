@@ -32,7 +32,7 @@ The option has three conditions:
 |---|---|
 | Technically justified | The two reasons above; slide 4 ("Deployment topology: one Docker host", including "Why not Cloud Run?") and slide 5 ("where the power lives") |
 | Documented in the presentation and README | Slides 4–6; this section; [Architecture at a glance](#architecture-at-a-glance); map rows D1–D5 |
-| Supported by the demo video and source code | The video runs the whole stack live, including a Commander restart with a pending approval (about 6:20); `docker-compose.yml`, `control_plane/` |
+| Supported by the demo video and source code | The video runs the whole stack live, including a Commander restart with a pending approval (about 5:47); `docker-compose.yml`, `control_plane/` |
 
 State is durable, not in-process: LangGraph checkpoints, incidents, traces and long-term memory live in Postgres (pager-db) on the named volume `pager-db-data`, so a pending approval survives a Commander restart (map row F5). The same stack would run on one cloud VM; `docs/EVAL_REPORT.md` §2.6 estimates its cost. That deployment was not built or measured.
 
