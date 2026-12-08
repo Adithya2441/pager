@@ -445,3 +445,4 @@ The first cut of the demo video showed two dashboard bugs. Both are fixed in `da
 ## 2026-12-08 — P9 Video: own voiceover
 
 The final demo video (8:50) is narrated in my own voice instead of the synthesized one; the footage is unchanged. README: the Commander restart now starts at about 5:47 in the video (it was about 6:20 in the longer synthesized cut). No code changes.
+- README: a "Demo video" section says where each feature appears in the video, which waits were cut and why (as the course asked for paused recordings), that the dashboard clicks were sent by a recording script through the real dashboard, and how the corpus is loaded.
