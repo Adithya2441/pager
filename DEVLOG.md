@@ -441,3 +441,7 @@ The first cut of the demo video showed two dashboard bugs. Both are fixed in `da
 - `make ui-test` checks all three; each assertion fails with its fix reverted. Tests: 666 passed; `make ui-test` passed (53 events).
 - Two smaller card fixes from the same review: a card or timeline row scrolled into view now clears the sticky header (its "Approval needed · cycle N" heading was hidden under it), and with the Modify form open the plain button reads "Approve as proposed", so it is clear it ignores the edit.
 - README: a "Deployment path" section states that Pager takes the assignment's alternative-topology option (§4) and maps each of its three conditions (justified, documented, shown in the video and code) to the evidence, plus where durable state lives.
+
+## 2026-12-08 — P9 Video: own voiceover
+
+The final demo video (8:50) is narrated in my own voice instead of the synthesized one; the footage is unchanged. README: the Commander restart now starts at about 5:47 in the video (it was about 6:20 in the longer synthesized cut). No code changes.
