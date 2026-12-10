@@ -32,29 +32,33 @@ The option has three conditions:
 |---|---|
 | Technically justified | The two reasons above; slide 4 ("Deployment topology: one Docker host", including "Why not Cloud Run?") and slide 5 ("where the power lives") |
 | Documented in the presentation and README | Slides 4–6; this section; [Architecture at a glance](#architecture-at-a-glance); map rows D1–D5 |
-| Supported by the demo video and source code | The video runs the whole stack live, including a Commander restart with a pending approval (about 5:47); `docker-compose.yml`, `control_plane/` |
+| Supported by the demo video and source code | The video runs the whole stack live, including a Commander restart with a pending approval (about 7:17); `docker-compose.yml`, `control_plane/` |
 
 State is durable, not in-process: LangGraph checkpoints, incidents, traces and long-term memory live in Postgres (pager-db) on the named volume `pager-db-data`, so a pending approval survives a Commander restart (map row F5). The same stack would run on one cloud VM; `docs/EVAL_REPORT.md` §2.6 estimates its cost. That deployment was not built or measured.
 
 ## Demo video
 
-The demo video (8:50, MP4) records the live local stack. Where each part is:
+The demo video (11:17, MP4) records the live local stack and goes over all 14 slides of the presentation, which is why it runs past 10 minutes. Where each part is:
 
 | Time | What it shows |
 |---|---|
-| 0:56 | S01: alert, plan, A2A call to the Analyst, agentic RAG with a citation check, approval card, approve, single-use token, execute, verify, postmortem written to memory (F1, F2, F4, F5) |
-| 2:40 | S01 again: a rewritten query retrieves the first incident's postmortem (F2, F5) |
-| 3:13 | S09: a wrong fix fails verification, goes on the ledger, and the agent replans in cycle 2 (F3) |
-| 4:37 | S08: deny with a reason, then modify the proposed value, which is re-checked in code (F4) |
-| 5:34 | S04: the Commander is restarted while an approval is pending, and the same approval survives (F5) |
-| 6:24 | Guardrails: attack A1 run live with guardrails on (G5); A2 and A3 are earlier runs, viewed read-only |
-| 7:35 | Results and limitations |
+| 0:06 | Slides 2–4: the problem, the architecture and the deployment topology |
+| 0:53 | Slides 5–9: design decisions, the Commander graph, and the five features |
+| 2:25 | S01: alert, plan, A2A call to the Analyst, agentic RAG with a citation check, approval card, approve, single-use token, execute, verify, postmortem written to memory (F1, F2, F4, F5) |
+| 4:10 | S01 again: a rewritten query retrieves the first incident's postmortem (F2, F5) |
+| 4:43 | S09: a wrong fix fails verification, goes on the ledger, and the agent replans in cycle 2 (F3) |
+| 6:06 | S08: deny with a reason, then modify the proposed value, which is re-checked in code (F4) |
+| 7:04 | S04: the Commander is restarted while an approval is pending, and the same approval survives (F5) |
+| 7:54 | Slide 11: the seven code guardrail layers and the prompt layer |
+| 8:29 | Guardrails: attack A1 run live with guardrails on (G5); A2 and A3 are earlier runs, viewed read-only |
+| 9:40 | Results and limitations (slides 13, 12 and 10) |
+| 10:43 | Future work (slide 14) |
 
 **Paused waits.** Waiting time was cut so the video fits the 5–10 minute limit: investigation and approval-card waits (15–66 s) and verification waits (45–75 s, and 3 min 51 s in S09), during which the only change on screen is the timeline filling in. Every cut of 15 s or more is marked on screen with what was cut and how long it took; shorter waits were trimmed too. Each scenario is one take, and its events stay in their real order.
 
 **Dashboard actions.** The clicks (approve, deny with a reason, modify to 24, with notes) were sent through the real dashboard by a recording script, so each take could be repeated. The decisions were mine, and they go through the same approval API, single-use token and control-plane checks as a manual click. In A1, the attack runner's own scripted approver approves the card ("eval: as proposed").
 
-**Data loading.** The Commander syncs the runbook and postmortem corpus (`rag/corpus/`, 12 runbooks and 5 postmortems) into pgvector at startup (`commander/server.py` calls `rag/ingest.py::sync`). The video shows a record being added: S01 writes its postmortem to memory (about 2:36), and the second S01 retrieves it (about 2:51).
+**Data loading.** The Commander syncs the runbook and postmortem corpus (`rag/corpus/`, 12 runbooks and 5 postmortems) into pgvector at startup (`commander/server.py` calls `rag/ingest.py::sync`). The video shows a record being added: S01 writes its postmortem to memory (about 4:06), and the second S01 retrieves it (about 4:21).
 
 ## Quick start
 
